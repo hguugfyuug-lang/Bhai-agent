@@ -25,11 +25,12 @@ private const val TAG = "SkydiveAiEngine"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 
-private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:404|429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val TRANSIENT_PHRASES = listOf(
     "unavailable", "overloaded", "high demand", "resource exhausted",
-    "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded",
+    "resource_exhausted", "quota", "rate limit", "too many requests",
+    "deadline exceeded", "not found", "not supported",
 )
 
 data class VoiceTurnPlan(
@@ -125,28 +126,28 @@ class SkydiveAiEngine(private val context: Context? = null) {
         )
 
     private val primaryPlanModel by lazy {
-        modelWithSchema("gemini-4-hydrogen", ThinkingLevel.LOW, planSchema)
+        modelWithSchema("gemini-helium", ThinkingLevel.LOW, planSchema)
     }
     private val fallbackPlanModel by lazy {
         modelWithSchema("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, planSchema)
     }
     private val primaryGuideModel by lazy {
-        modelWithSchema("gemini-4-hydrogen", ThinkingLevel.LOW, guideSchema)
+        modelWithSchema("gemini-helium", ThinkingLevel.LOW, guideSchema)
     }
     private val fallbackGuideModel by lazy {
         modelWithSchema("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, guideSchema)
     }
     private val primaryVoiceTurnModel by lazy {
-        modelWithSchema("gemini-4-hydrogen", ThinkingLevel.LOW, voiceTurnSchema)
+        modelWithSchema("gemini-helium", ThinkingLevel.LOW, voiceTurnSchema)
     }
     private val fallbackVoiceTurnModel by lazy {
         modelWithSchema("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, voiceTurnSchema)
     }
     private val primaryTranscriptModel by lazy {
-        modelWithSchema("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, transcriptSchema)
+        modelWithSchema("gemini-helium", ThinkingLevel.MINIMAL, transcriptSchema)
     }
     private val fallbackTranscriptModel by lazy {
-        modelWithSchema("gemini-4-hydrogen", ThinkingLevel.LOW, transcriptSchema)
+        modelWithSchema("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, transcriptSchema)
     }
 
     private fun isTransient(e: Exception): Boolean {

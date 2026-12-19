@@ -358,9 +358,9 @@ fun PilotScreen(
                 // v2.0 Live Telemetry HUD Strip
                 item {
                     V2TelemetryStrip(
-                        aiTitle = if (universalAiConfig.apiKey.isBlank()) "Built-in" else detectedProvider.shortBadge,
+                        aiTitle = if (universalAiConfig.apiKey.isBlank()) "HELIUM" else detectedProvider.shortBadge,
                         aiSub = when {
-                            universalAiConfig.apiKey.isBlank() -> "Tap to set API"
+                            universalAiConfig.apiKey.isBlank() -> "Free-tier • Auto"
                             universalAiConfig.lastLatencyMs > 0L -> "${universalAiConfig.lastLatencyMs}ms fast"
                             else -> "Ready • Auto"
                         },

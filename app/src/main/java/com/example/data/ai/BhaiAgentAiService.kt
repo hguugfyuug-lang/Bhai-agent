@@ -32,11 +32,12 @@ import org.json.JSONObject
 import kotlin.math.max
 
 private const val TAG = "BhaiAgentAiService"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val PRIMARY_TIMEOUT_MS = 20_000L
+private const val FALLBACK_TIMEOUT_MS = 20_000L
+private const val TERTIARY_TIMEOUT_MS = 20_000L
 private const val MAX_IMAGE_DIMENSION = 1280
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:404|429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "unavailable",
@@ -48,6 +49,8 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "rate limit",
     "too many requests",
     "deadline exceeded",
+    "not found",
+    "not supported",
 )
 
 data class GeneratedSkillDraft(
@@ -202,22 +205,39 @@ class BhaiAgentAiService(private val context: Context? = null) {
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
+        tertiary: GenerativeModel? = null,
         block: suspend (GenerativeModel, Boolean) -> T,
     ): T {
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary, false) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            Log.w(TAG, "Primary Helium model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
+            Log.w(TAG, "Primary Helium model hit transient/quota/404 error; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, true) }
+        if (tertiary == null) {
+            return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, true) }
+        }
+        try {
+            return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback, true) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(TAG, "Secondary free-tier model timed out; trying final fallback", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) {
+                throw e
+            }
+            Log.w(TAG, "Secondary free-tier model hit transient/quota/404 error; trying final fallback", e)
+        }
+        return withTimeout(TERTIARY_TIMEOUT_MS) { block(tertiary, true) }
     }
 
     fun buildSystemInstruction(
@@ -313,13 +333,14 @@ class BhaiAgentAiService(private val context: Context? = null) {
         }
 
         val (primaryName, primaryLevel, primaryBadge) = when (modelTier) {
-            AgentModelTier.SMART -> Triple("gemini-4-hydrogen", ThinkingLevel.LOW, AgentModelTier.SMART.badge)
-            AgentModelTier.DEEP -> Triple("gemini-4-hydrogen", ThinkingLevel.MEDIUM, AgentModelTier.DEEP.badge)
-            AgentModelTier.FAST -> Triple("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, AgentModelTier.FAST.badge)
+            AgentModelTier.SMART -> Triple("gemini-helium", ThinkingLevel.LOW, AgentModelTier.SMART.badge)
+            AgentModelTier.DEEP -> Triple("gemini-helium", ThinkingLevel.MEDIUM, AgentModelTier.DEEP.badge)
+            AgentModelTier.FAST -> Triple("gemini-helium", ThinkingLevel.MINIMAL, AgentModelTier.FAST.badge)
         }
 
         val primaryModel = createChatModel(primaryName, primaryLevel, systemText)
         val fallbackModel = createChatModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, systemText)
+        val tertiaryModel = createChatModel("gemini-4-hydrogen", ThinkingLevel.LOW, systemText)
 
         // Keep the last 16 valid messages to preserve fast context window
         val chatHistory: List<Content> = historyMessages
@@ -337,33 +358,18 @@ class BhaiAgentAiService(private val context: Context? = null) {
             text(userPrompt.ifBlank { "Please analyze the attached image in detail." })
         }
 
-        return if (modelTier == AgentModelTier.FAST) {
+        return runWithFallback(primaryModel, fallbackModel, tertiaryModel) { model, usedFallback ->
             val buffer = StringBuilder()
-            withTimeout(FALLBACK_TIMEOUT_MS) {
-                val chat = fallbackModel.startChat(history = chatHistory)
-                chat.sendMessageStream(promptContent).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        buffer.append(delta)
-                        onChunk(buffer.toString(), false)
-                    }
+            val chat = model.startChat(history = chatHistory)
+            chat.sendMessageStream(promptContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) {
+                    buffer.append(delta)
+                    onChunk(buffer.toString(), usedFallback)
                 }
             }
-            buffer.toString() to primaryBadge
-        } else {
-            runWithFallback(primaryModel, fallbackModel) { model, usedFallback ->
-                val buffer = StringBuilder()
-                val chat = model.startChat(history = chatHistory)
-                chat.sendMessageStream(promptContent).collect { chunk ->
-                    val delta = chunk.text
-                    if (!delta.isNullOrEmpty()) {
-                        buffer.append(delta)
-                        onChunk(buffer.toString(), usedFallback)
-                    }
-                }
-                val finalBadge = if (usedFallback) "FAST • AUTO" else primaryBadge
-                buffer.toString() to finalBadge
-            }
+            val finalBadge = if (usedFallback) "FREE • AUTO" else primaryBadge
+            buffer.toString() to finalBadge
         }
     }
 
@@ -395,9 +401,10 @@ class BhaiAgentAiService(private val context: Context? = null) {
             } else if (!FirebaseSafetyHelper.isFirebaseAvailable(ctx)) {
                 throw FriendlyAiException("কোনো API Key সেট করা নেই। Studio ট্যাবে গিয়ে API Key দিন।")
             } else {
-                val primary = createStructuredModel("gemini-4-hydrogen", ThinkingLevel.LOW, skillSchema)
+                val primary = createStructuredModel("gemini-helium", ThinkingLevel.LOW, skillSchema)
                 val fallback = createStructuredModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, skillSchema)
-                runWithFallback(primary, fallback) { model, _ ->
+                val tertiary = createStructuredModel("gemini-4-hydrogen", ThinkingLevel.LOW, skillSchema)
+                runWithFallback(primary, fallback, tertiary) { model, _ ->
                     val buffer = StringBuilder()
                     model.generateContentStream(prompt).collect { chunk ->
                         buffer.append(chunk.text.orEmpty())
@@ -406,9 +413,10 @@ class BhaiAgentAiService(private val context: Context? = null) {
                 }
             }
         } else {
-            val primary = createStructuredModel("gemini-4-hydrogen", ThinkingLevel.LOW, skillSchema)
+            val primary = createStructuredModel("gemini-helium", ThinkingLevel.LOW, skillSchema)
             val fallback = createStructuredModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, skillSchema)
-            runWithFallback(primary, fallback) { model, _ ->
+            val tertiary = createStructuredModel("gemini-4-hydrogen", ThinkingLevel.LOW, skillSchema)
+            runWithFallback(primary, fallback, tertiary) { model, _ ->
                 val buffer = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     buffer.append(chunk.text.orEmpty())
@@ -466,9 +474,10 @@ class BhaiAgentAiService(private val context: Context? = null) {
             } else if (!FirebaseSafetyHelper.isFirebaseAvailable(ctx)) {
                 throw FriendlyAiException("কোনো API Key সেট করা নেই। Studio ট্যাবে গিয়ে API Key দিন।")
             } else {
-                val primary = createStructuredModel("gemini-4-hydrogen", ThinkingLevel.LOW, memoryExtractionSchema)
+                val primary = createStructuredModel("gemini-helium", ThinkingLevel.LOW, memoryExtractionSchema)
                 val fallback = createStructuredModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, memoryExtractionSchema)
-                runWithFallback(primary, fallback) { model, _ ->
+                val tertiary = createStructuredModel("gemini-4-hydrogen", ThinkingLevel.LOW, memoryExtractionSchema)
+                runWithFallback(primary, fallback, tertiary) { model, _ ->
                     val buffer = StringBuilder()
                     model.generateContentStream(prompt).collect { chunk ->
                         buffer.append(chunk.text.orEmpty())
@@ -477,9 +486,10 @@ class BhaiAgentAiService(private val context: Context? = null) {
                 }
             }
         } else {
-            val primary = createStructuredModel("gemini-4-hydrogen", ThinkingLevel.LOW, memoryExtractionSchema)
+            val primary = createStructuredModel("gemini-helium", ThinkingLevel.LOW, memoryExtractionSchema)
             val fallback = createStructuredModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, memoryExtractionSchema)
-            runWithFallback(primary, fallback) { model, _ ->
+            val tertiary = createStructuredModel("gemini-4-hydrogen", ThinkingLevel.LOW, memoryExtractionSchema)
+            runWithFallback(primary, fallback, tertiary) { model, _ ->
                 val buffer = StringBuilder()
                 model.generateContentStream(prompt).collect { chunk ->
                     buffer.append(chunk.text.orEmpty())

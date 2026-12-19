@@ -12,20 +12,20 @@ enum class AgentModelTier(
     SMART(
         id = "smart",
         label = "Smart",
-        subtitle = "Balanced speed & intelligence (Low thinking)",
-        badge = "SMART • H4",
+        subtitle = "Gemini Helium balanced speed & IQ (Low thinking)",
+        badge = "HELIUM • SMART",
     ),
     DEEP(
         id = "deep",
         label = "Deep",
-        subtitle = "Deeper reasoning for coding & architecture",
-        badge = "DEEP • H4",
+        subtitle = "Gemini Helium deeper coding & reasoning (Medium)",
+        badge = "HELIUM • DEEP",
     ),
     FAST(
         id = "fast",
         label = "Fast",
-        subtitle = "Ultra-low latency quick answers",
-        badge = "FAST • LITE",
+        subtitle = "Gemini Helium ultra-fast free-tier (Minimal)",
+        badge = "HELIUM • FAST",
     );
 
     companion object {

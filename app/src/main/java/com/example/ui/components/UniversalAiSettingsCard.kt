@@ -92,7 +92,7 @@ fun UniversalAiSettingsCard(
 
     val badgeText = when {
         sanitizedPreview.isNotBlank() -> "${detectedProvider.shortBadge} • ${if (config.lastLatencyMs > 0) "${config.lastLatencyMs}ms" else "KEY"}"
-        else -> "BUILT-IN / AUTO"
+        else -> "HELIUM / AUTO"
     }
 
     Surface(

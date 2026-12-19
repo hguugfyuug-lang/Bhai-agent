@@ -29,11 +29,12 @@ private const val TAG = "SkydiveAutonomous"
 private const val PRIMARY_TIMEOUT_MS = 22_000L
 private const val FALLBACK_TIMEOUT_MS = 32_000L
 
-private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:404|429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
 private val TRANSIENT_PHRASES = listOf(
     "unavailable", "overloaded", "high demand", "resource exhausted",
-    "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded",
+    "resource_exhausted", "quota", "rate limit", "too many requests",
+    "deadline exceeded", "not found", "not supported",
 )
 
 enum class AutonomousActionType {
@@ -131,22 +132,22 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
         )
 
     private val primaryStepModel by lazy {
-        buildModel("gemini-4-hydrogen", ThinkingLevel.LOW, nextActionSchema)
+        buildModel("gemini-helium", ThinkingLevel.LOW, nextActionSchema)
     }
     private val fallbackStepModel by lazy {
         buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, nextActionSchema)
     }
     private val primaryVoiceModel by lazy {
-        buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, voiceGoalSchema)
+        buildModel("gemini-helium", ThinkingLevel.MINIMAL, voiceGoalSchema)
     }
     private val fallbackVoiceModel by lazy {
-        buildModel("gemini-4-hydrogen", ThinkingLevel.LOW, voiceGoalSchema)
+        buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, voiceGoalSchema)
     }
     private val primaryPlanModel by lazy {
-        buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, missionPlanSchema)
+        buildModel("gemini-helium", ThinkingLevel.MINIMAL, missionPlanSchema)
     }
     private val fallbackPlanModel by lazy {
-        buildModel("gemini-4-hydrogen", ThinkingLevel.LOW, missionPlanSchema)
+        buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, missionPlanSchema)
     }
 
     private fun isNonTransientMessage(raw: String): Boolean {

@@ -195,7 +195,7 @@ private fun BhaiAgentApp(viewModel: BhaiAgentViewModel = viewModel()) {
     }
     val aiEngineBadge = remember(universalAiConfig, detectedProvider) {
         when {
-            universalAiConfig.apiKey.isBlank() -> "BUILT-IN"
+            universalAiConfig.apiKey.isBlank() -> "HELIUM"
             universalAiConfig.lastLatencyMs > 0L -> "${detectedProvider.shortBadge} ${universalAiConfig.lastLatencyMs}ms"
             else -> detectedProvider.shortBadge
         }
