@@ -1,0 +1,6 @@
+{
+  "name": "BHAI AGENT",
+  "description": "Smart mobile AI agent with slash modes, persistent memory, custom skills, multimodal chat, and voice input — by Developer Saidul.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,70 @@
+<resources>
+    <string name="app_name">BHAI AGENT</string>
+    <string name="brand_subtitle">Mobile AI Agent • by Developer Saidul</string>
+    <string name="developer_credit">Developed by Saidul</string>
+
+    <!-- Navigation -->
+    <string name="nav_pilot">Pilot</string>
+    <string name="nav_agent">Chat</string>
+    <string name="nav_skills">Skills</string>
+    <string name="nav_memory">Memory</string>
+    <string name="nav_studio">Studio</string>
+
+    <!-- Accessibility Pilot Service -->
+    <string name="accessibility_service_label">BHAI AGENT Pilot</string>
+    <string name="accessibility_service_description">Lets BHAI AGENT read visible screen text and perform taps, typing, scrolling, and navigation only when you actively run a Pilot task.</string>
+
+    <!-- Chat Screen -->
+    <string name="chat_greeting">Assalamu Alaikum! How can I help?</string>
+    <string name="chat_subgreeting">Ask in English, Bangla, or Banglish — code, plan, analyze images, or build scripts.</string>
+    <string name="chat_input_placeholder">Message BHAI AGENT or pick /mode…</string>
+    <string name="chat_new_session">New Chat</string>
+    <string name="chat_history_title">Conversations</string>
+    <string name="chat_empty_history">No saved conversations yet.</string>
+    <string name="chat_thinking">Thinking…</string>
+    <string name="chat_error_generic">Could not reach BHAI AGENT right now.</string>
+    <string name="chat_voice_unavailable">Voice input is not available on this device.</string>
+    <string name="chat_copied">Copied to clipboard</string>
+    <string name="chat_image_attached">Image attached</string>
+    <string name="chat_image_too_large">Please pick a smaller image (under 10 MB).</string>
+    <string name="chat_retry">Retry</string>
+    <string name="chat_stop">Stop</string>
+    <string name="chat_send">Send</string>
+    <string name="chat_attach_image">Attach image</string>
+    <string name="chat_voice_input">Voice input</string>
+    <string name="chat_speak_response">Read aloud</string>
+    <string name="chat_stop_speaking">Stop reading</string>
+    <string name="chat_share_message">Share message</string>
+    <string name="chat_copy_message">Copy message</string>
+
+    <!-- Model tiers -->
+    <string name="model_smart">Smart</string>
+    <string name="model_deep">Deep</string>
+    <string name="model_fast">Fast</string>
+
+    <!-- Skills Screen -->
+    <string name="skills_title">Agent Skills</string>
+    <string name="skills_subtitle">Activate skills to upgrade BHAI AGENT capabilities</string>
+    <string name="skills_new">New Skill</string>
+    <string name="skills_generate_ai">Generate with AI</string>
+    <string name="skills_run">Run</string>
+    <string name="skills_empty">No skills match your filter.</string>
+    <string name="skills_delete_confirm">Delete skill?</string>
+
+    <!-- Memory Screen -->
+    <string name="memory_title">Persistent Memory</string>
+    <string name="memory_subtitle">Facts remembered locally across all conversations</string>
+    <string name="memory_add">Add Memory</string>
+    <string name="memory_extract_ai">Extract from Chat</string>
+    <string name="memory_search_hint">Search memories…</string>
+    <string name="memory_empty">No memories saved yet. Add facts like your language, stack, or goals.</string>
+
+    <!-- Studio Screen -->
+    <string name="studio_title">Agent Studio</string>
+    <string name="studio_subtitle">Engine controls, bridge presets &amp; developer info</string>
+    <string name="studio_export_chat">Export Chat (.md)</string>
+    <string name="studio_share_chat">Share Transcript</string>
+    <string name="studio_clear_chats">Clear All Chats</string>
+    <string name="studio_harnesses_title">Host Harness Bridge Presets</string>
+    <string name="studio_harnesses_desc">Copy ready-to-run CLI bridge commands to link Termux or desktop coding harnesses.</string>
+</resources>
