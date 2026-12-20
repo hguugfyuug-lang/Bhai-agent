@@ -53,8 +53,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,12 +67,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.ai.UniversalAiNormalizer
 import com.example.data.ai.configureAppCheck
+import com.example.service.BhaiNotificationListenerService
 import com.example.service.SkydiveVoiceController
 import com.example.service.VoiceEngineState
+import com.example.ui.components.isBatteryOptimizationUnrestricted
 import com.example.ui.components.v2GradientBorder
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.MemoryScreen
@@ -185,6 +192,40 @@ private fun BhaiAgentApp(viewModel: BhaiAgentViewModel = viewModel()) {
     val aiProbeResult by viewModel.aiProbeResult.collectAsStateWithLifecycle()
     val missionHistory by viewModel.missionHistory.collectAsStateWithLifecycle()
     val missionSpeedPreset by viewModel.missionSpeedPreset.collectAsStateWithLifecycle()
+    // v4.0 & Skydive A-Z state
+    val v4Settings by viewModel.v4Settings.collectAsStateWithLifecycle()
+    val routines by viewModel.routines.collectAsStateWithLifecycle()
+    val autoReplyLogs by viewModel.autoReplyLogs.collectAsStateWithLifecycle()
+    val isTestingElevenLabs by viewModel.isTestingElevenLabs.collectAsStateWithLifecycle()
+    val screenReadSnapshot by viewModel.screenReadSnapshot.collectAsStateWithLifecycle()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var notificationAccessEnabled by remember(context) {
+        mutableStateOf(BhaiNotificationListenerService.isNotificationAccessEnabled(context))
+    }
+    var batteryUnrestricted by remember(context) {
+        mutableStateOf(isBatteryOptimizationUnrestricted(context))
+    }
+    var hasMicrophone by remember(context) {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+        )
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationAccessEnabled = BhaiNotificationListenerService.isNotificationAccessEnabled(context)
+                batteryUnrestricted = isBatteryOptimizationUnrestricted(context)
+                hasMicrophone = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                viewModel.refreshAccessibilityStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val detectedProvider = remember(universalAiConfig) {
         UniversalAiNormalizer.detectProvider(
@@ -269,10 +310,11 @@ private fun BhaiAgentApp(viewModel: BhaiAgentViewModel = viewModel()) {
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        hasMicrophone = granted
         if (granted) {
             voiceController.startLiveListening()
         } else {
-            viewModel.postSnackbar("Allow microphone permission to use Skydive Live Voice.")
+            viewModel.postSnackbar("Allow microphone permission to use live voice.")
         }
     }
 
@@ -378,6 +420,13 @@ private fun BhaiAgentApp(viewModel: BhaiAgentViewModel = viewModel()) {
                                 universalAiConfig = universalAiConfig,
                                 missionHistory = missionHistory,
                                 missionSpeedPreset = missionSpeedPreset,
+                                v4Settings = v4Settings,
+                                routines = routines,
+                                connectedAppsCount = viewModel.connectedAppsCount,
+                                screenReadSnapshot = screenReadSnapshot,
+                                hasMicrophone = hasMicrophone,
+                                batteryUnrestricted = batteryUnrestricted,
+                                notificationAccessEnabled = notificationAccessEnabled,
                                 voiceState = voiceState,
                                 voiceRms = voiceRms,
                                 voiceSpeechDurationSec = voiceSpeechDuration,
@@ -387,11 +436,23 @@ private fun BhaiAgentApp(viewModel: BhaiAgentViewModel = viewModel()) {
                                 voiceLang = voiceLang,
                                 onStartLiveVoice = startLiveVoiceWithPermission,
                                 onStopLiveVoice = voiceController::stopSession,
+                                onRequestMicrophone = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                                 onToggleHandsFree = {
                                     voiceController.setHandsFree(!handsFreeEnabled)
                                 },
                                 onCycleVoiceLang = voiceController::cycleLanguage,
                                 onToggleFloatingOrb = viewModel::setFloatingOrbEnabled,
+                                onToggleStealth = viewModel::setStealthMode,
+                                onToggleDirectAutoSend = viewModel::setDirectAutoSend,
+                                onReadActiveScreen = viewModel::readActiveScreenText,
+                                onWriteActiveScreen = viewModel::writeToActiveScreen,
+                                onPauseResumeAutonomous = viewModel::pauseOrResumeAutonomous,
+                                onSteerAutonomous = viewModel::steerAutonomous,
+                                onStartLiveGuide = viewModel::startLiveGuide,
+                                onDismissLiveGuide = viewModel::dismissLiveGuide,
+                                onRunRoutine = viewModel::runRoutine,
+                                onSaveRoutine = viewModel::saveRoutine,
+                                onDeleteRoutine = viewModel::deleteRoutine,
                                 onStopAutonomous = viewModel::stopAutonomousGoal,
                                 onAutonomousApproval = viewModel::submitAutonomousApproval,
                                 onCommandChange = viewModel::updatePilotCommand,
@@ -486,6 +547,11 @@ private fun BhaiAgentApp(viewModel: BhaiAgentViewModel = viewModel()) {
                                 universalAiConfig = universalAiConfig,
                                 isProbingAi = isProbingAi,
                                 aiProbeResult = aiProbeResult,
+                                v4Settings = v4Settings,
+                                autoReplyLogs = autoReplyLogs,
+                                notificationAccessEnabled = notificationAccessEnabled,
+                                connectedAppsCount = viewModel.connectedAppsCount,
+                                isTestingElevenLabs = isTestingElevenLabs,
                                 onToggleDarkTheme = viewModel::setDarkTheme,
                                 onToggleAutoSpeak = viewModel::setAutoSpeak,
                                 onToggleFloatingOrb = viewModel::setFloatingOrbEnabled,
@@ -495,6 +561,13 @@ private fun BhaiAgentApp(viewModel: BhaiAgentViewModel = viewModel()) {
                                 onTestAndProbeAi = viewModel::testAndProbeUniversalAi,
                                 onToggleAutoFastModel = viewModel::toggleAutoFastModel,
                                 onClearUniversalApiKey = viewModel::clearUniversalApiKey,
+                                onToggleStealth = viewModel::setStealthMode,
+                                onToggleDirectAutoSend = viewModel::setDirectAutoSend,
+                                onSaveAutoReply = viewModel::saveAutoReplyConfig,
+                                onClearAutoReplyLogs = viewModel::clearAutoReplyLogs,
+                                onSaveElevenLabs = viewModel::saveElevenLabsConfig,
+                                onTestElevenLabs = viewModel::testElevenLabsVoice,
+                                onSaveSkydivePro = viewModel::saveSkydiveProSettings,
                                 onBuildTranscript = viewModel::buildMarkdownTranscript,
                                 onClearAllChats = viewModel::clearAllConversations,
                                 onShowSnackbar = viewModel::postSnackbar,

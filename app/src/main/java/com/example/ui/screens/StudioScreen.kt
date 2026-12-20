@@ -65,9 +65,15 @@ import com.example.data.ai.AiProvider
 import com.example.data.ai.ConnectionProbeResult
 import com.example.data.ai.UniversalAiConfig
 import com.example.data.local.AgentModelTier
+import com.example.data.local.AutoReplyLogEntry
+import com.example.data.local.CursorSpeed
+import com.example.data.local.V4Settings
 import com.example.ui.components.AuroraBackdrop
+import com.example.ui.components.ElevenLabsVoiceCard
+import com.example.ui.components.SkydiveProControlsCard
 import com.example.ui.components.StatusPillBadge
 import com.example.ui.components.UniversalAiSettingsCard
+import com.example.ui.components.V4StealthAndAutoReplyCard
 import com.example.ui.components.v2GradientBorder
 import com.example.ui.theme.MonoFontFamily
 
@@ -113,6 +119,11 @@ fun StudioScreen(
     universalAiConfig: UniversalAiConfig,
     isProbingAi: Boolean,
     aiProbeResult: ConnectionProbeResult?,
+    v4Settings: V4Settings,
+    autoReplyLogs: List<AutoReplyLogEntry>,
+    notificationAccessEnabled: Boolean,
+    connectedAppsCount: Int,
+    isTestingElevenLabs: Boolean,
     onToggleDarkTheme: (Boolean) -> Unit,
     onToggleAutoSpeak: (Boolean) -> Unit,
     onToggleFloatingOrb: (Boolean) -> Unit,
@@ -122,6 +133,13 @@ fun StudioScreen(
     onTestAndProbeAi: (AiProvider, String, String, String, Boolean) -> Unit,
     onToggleAutoFastModel: (Boolean) -> Unit,
     onClearUniversalApiKey: () -> Unit,
+    onToggleStealth: (Boolean) -> Unit,
+    onToggleDirectAutoSend: (Boolean) -> Unit,
+    onSaveAutoReply: (Boolean, String, Boolean, Boolean, Boolean, Boolean) -> Unit,
+    onClearAutoReplyLogs: () -> Unit,
+    onSaveElevenLabs: (Boolean, String, String, String) -> Unit,
+    onTestElevenLabs: (String, String, String) -> Unit,
+    onSaveSkydivePro: (CursorSpeed, Boolean, Boolean, Boolean, String) -> Unit,
     onBuildTranscript: () -> String,
     onClearAllChats: () -> Unit,
     onShowSnackbar: (String) -> Unit,
@@ -193,8 +211,8 @@ fun StudioScreen(
                             horizontalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
                             Image(
-                                painter = painterResource(id = R.drawable.img_v2_core_emblem_1797672126809),
-                                contentDescription = "BHAI AGENT v2 core emblem",
+                                painter = painterResource(id = R.drawable.ic_v4_launcher_logo_1797788036866),
+                                contentDescription = "BHAI AGENT v4 core emblem",
                                 modifier = Modifier
                                     .size(64.dp)
                                     .clip(CircleShape)
@@ -212,18 +230,18 @@ fun StudioScreen(
                                         color = Color.White,
                                     )
                                     StatusPillBadge(
-                                        text = "v2.0",
+                                        text = "v4.0",
                                         accentColor = MaterialTheme.colorScheme.secondary,
                                     )
                                 }
                                 Text(
-                                    text = "Hyperion Edition • Developer Saidul",
+                                    text = "Phantom Edition • Developer Saidul",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = MaterialTheme.colorScheme.primary,
                                 )
                                 Spacer(Modifier.height(4.dp))
                                 StatusPillBadge(
-                                    text = "UNIVERSAL AI • LIVE VISION",
+                                    text = "HELIUM • ELEVENLABS • STEALTH",
                                     accentColor = MaterialTheme.colorScheme.primary,
                                     showDot = true,
                                 )
@@ -252,6 +270,38 @@ fun StudioScreen(
                     onTestAndProbe = onTestAndProbeAi,
                     onToggleAutoFast = onToggleAutoFastModel,
                     onClearKey = onClearUniversalApiKey,
+                )
+            }
+
+            // v4.0 Stealth Mode, Direct Auto-Send & Background Inbox Auto-Reply
+            item {
+                V4StealthAndAutoReplyCard(
+                    settings = v4Settings,
+                    autoReplyLogs = autoReplyLogs,
+                    notificationAccessEnabled = notificationAccessEnabled,
+                    connectedAppsCount = connectedAppsCount,
+                    onToggleStealth = onToggleStealth,
+                    onToggleDirectAutoSend = onToggleDirectAutoSend,
+                    onSaveAutoReply = onSaveAutoReply,
+                    onClearAutoReplyLogs = onClearAutoReplyLogs,
+                )
+            }
+
+            // Skydive A-Z Pro Controls (Cursor Speed, Instant Takeover, Guide Default, Zero-Retention & Custom Rules)
+            item {
+                SkydiveProControlsCard(
+                    settings = v4Settings,
+                    onSaveSkydivePro = onSaveSkydivePro,
+                )
+            }
+
+            // v4.0 ElevenLabs Ultra-Fast Voice API
+            item {
+                ElevenLabsVoiceCard(
+                    settings = v4Settings,
+                    isTesting = isTestingElevenLabs,
+                    onSave = onSaveElevenLabs,
+                    onTestVoice = onTestElevenLabs,
                 )
             }
 
@@ -509,7 +559,7 @@ fun StudioScreen(
             // Footer credit
             item {
                 Text(
-                    text = "BHAI AGENT v2.0 Hyperion • Chats, skills & memories stay local. Supports Gemini, Groq, OpenAI, OpenRouter, DeepSeek, Anthropic & Custom URLs • by Developer Saidul.",
+                    text = "BHAI AGENT v4.0 Phantom • Stealth steps, direct auto-send, ElevenLabs voice & background inbox auto-reply. Chats, skills & memories stay local • by Developer Saidul.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),

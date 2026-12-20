@@ -11,6 +11,7 @@ import com.example.data.ai.AiConfigDataStore
 import com.example.data.ai.AiProvider
 import com.example.data.ai.BhaiAgentAiService
 import com.example.data.ai.ConnectionProbeResult
+import com.example.data.ai.ElevenLabsTtsClient
 import com.example.data.ai.ExtractedMemoryDraft
 import com.example.data.ai.GeneratedSkillDraft
 import com.example.data.ai.PilotStep
@@ -22,7 +23,9 @@ import com.example.data.ai.UniversalAiConfig
 import com.example.data.ai.UniversalAiNormalizer
 import com.example.data.local.AgentModelTier
 import com.example.data.local.AppDatabase
+import com.example.data.local.AutoReplyLogEntry
 import com.example.data.local.ConversationEntity
+import com.example.data.local.CursorSpeed
 import com.example.data.local.MemoryEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.MissionHistoryEntry
@@ -31,6 +34,9 @@ import com.example.data.local.MissionSpeedPreset
 import com.example.data.local.PreferencesRepository
 import com.example.data.local.SeedData
 import com.example.data.local.SkillEntity
+import com.example.data.local.SkydiveRoutine
+import com.example.data.local.V4Settings
+import com.example.data.local.V4SettingsStore
 import com.example.service.AutonomousUiState
 import com.example.service.BhaiAccessibilityService
 import com.example.service.OrbApprovalDecision
@@ -212,8 +218,25 @@ class BhaiAgentViewModel(application: Application) : AndroidViewModel(applicatio
     val missionHistory: StateFlow<List<MissionHistoryEntry>> = MissionHistoryStore.history
     val missionSpeedPreset: StateFlow<MissionSpeedPreset> = MissionHistoryStore.speedPreset
 
+    // --- v4.0 Stealth, Direct Auto-Send, ElevenLabs, Background Inbox Auto-Reply & Skydive A-Z ---
+    val v4Settings: StateFlow<V4Settings> = V4SettingsStore.settings
+    val autoReplyLogs: StateFlow<List<AutoReplyLogEntry>> = V4SettingsStore.autoReplyLogs
+    val routines: StateFlow<List<SkydiveRoutine>> = V4SettingsStore.routines
+
+    private val _isTestingElevenLabs = MutableStateFlow(false)
+    val isTestingElevenLabs: StateFlow<Boolean> = _isTestingElevenLabs.asStateFlow()
+
+    private val _screenReadSnapshot = MutableStateFlow("")
+    val screenReadSnapshot: StateFlow<String> = _screenReadSnapshot.asStateFlow()
+
+    val connectedAppsCount: Int by lazy {
+        actionExecutor.getInstalledAppNames(120).size
+    }
+
     init {
         MissionHistoryStore.hydrate(application)
+        V4SettingsStore.hydrate(application)
+        BhaiAccessibilityService.refreshConnectionState(application)
         viewModelScope.launch {
             if (skillDao.count() == 0) {
                 skillDao.insertAll(SeedData.defaultSkills)
@@ -736,6 +759,193 @@ class BhaiAgentViewModel(application: Application) : AndroidViewModel(applicatio
         _snackbarMessage.value = "Mission history cleared."
     }
 
+    // --- v4.0 Actions ---
+
+    fun setStealthMode(enabled: Boolean) {
+        V4SettingsStore.setStealthMode(getApplication(), enabled)
+        _snackbarMessage.value = if (enabled) "Stealth Mode ON — steps hidden." else "Steps visible again."
+    }
+
+    fun setDirectAutoSend(enabled: Boolean) {
+        V4SettingsStore.setDirectAutoSend(getApplication(), enabled)
+        _snackbarMessage.value = if (enabled) "Direct Auto-Send ON — no approval needed." else "Safety approval enabled."
+    }
+
+    fun saveElevenLabsConfig(enabled: Boolean, apiKey: String, voiceId: String, modelId: String) {
+        V4SettingsStore.saveElevenLabsConfig(getApplication(), enabled, apiKey, voiceId, modelId)
+        _snackbarMessage.value = if (enabled && apiKey.isNotBlank()) "ElevenLabs voice saved!" else "ElevenLabs settings updated."
+    }
+
+    fun testElevenLabsVoice(apiKey: String, voiceId: String, modelId: String) {
+        if (_isTestingElevenLabs.value) return
+        viewModelScope.launch {
+            _isTestingElevenLabs.value = true
+            try {
+                val (_, msg) = ElevenLabsTtsClient.testVoiceConnection(
+                    context = getApplication(),
+                    apiKey = apiKey,
+                    voiceId = voiceId,
+                    modelId = modelId,
+                )
+                _snackbarMessage.value = msg
+            } finally {
+                _isTestingElevenLabs.value = false
+            }
+        }
+    }
+
+    fun saveAutoReplyConfig(
+        enabled: Boolean,
+        persona: String,
+        facebook: Boolean,
+        whatsApp: Boolean,
+        instagram: Boolean,
+        sms: Boolean,
+    ) {
+        V4SettingsStore.saveAutoReplyConfig(
+            context = getApplication(),
+            enabled = enabled,
+            persona = persona,
+            facebook = facebook,
+            whatsApp = whatsApp,
+            instagram = instagram,
+            sms = sms,
+        )
+        _snackbarMessage.value = if (enabled) "Background Auto-Reply ON!" else "Auto-Reply persona saved."
+    }
+
+    fun clearAutoReplyLogs() {
+        V4SettingsStore.clearAutoReplyLogs(getApplication())
+        _snackbarMessage.value = "Auto-reply log cleared."
+    }
+
+    fun refreshAccessibilityStatus(): Boolean =
+        BhaiAccessibilityService.refreshConnectionState(getApplication())
+
+    fun readActiveScreenText() {
+        val svc = BhaiAccessibilityService.instance
+        if (svc == null) {
+            val enabled = BhaiAccessibilityService.refreshConnectionState(getApplication())
+            _screenReadSnapshot.value = if (enabled) {
+                "BHAI Pilot is already ON and reconnecting. Switch to another app or try again in a second."
+            } else {
+                "Enable BHAI AGENT Pilot in Accessibility Settings to read any screen."
+            }
+            return
+        }
+        val text = svc.readVisibleScreenSummary(45)
+        _screenReadSnapshot.value = text
+        _snackbarMessage.value = "Live screen read complete."
+    }
+
+    fun writeToActiveScreen(text: String, pressEnter: Boolean) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val svc = BhaiAccessibilityService.instance
+        if (svc == null) {
+            val enabled = BhaiAccessibilityService.refreshConnectionState(getApplication())
+            _snackbarMessage.value = if (enabled) {
+                "BHAI Pilot is already ON — reconnecting. Try again in a moment."
+            } else {
+                "Enable BHAI AGENT Pilot in Accessibility Settings first."
+            }
+            return
+        }
+        val ok = svc.typeIntoField("", clean, pressEnter)
+        _snackbarMessage.value = if (ok) {
+            if (pressEnter) "Wrote & sent: \"$clean\"" else "Wrote: \"$clean\""
+        } else {
+            "No text input field focused on screen."
+        }
+    }
+
+    // --- Skydive A-Z Controls ---
+    fun saveSkydiveProSettings(
+        cursorSpeed: CursorSpeed,
+        instantTakeoverEnabled: Boolean,
+        zeroRetentionMode: Boolean,
+        guideModeDefault: Boolean,
+        customInstructions: String,
+    ) {
+        V4SettingsStore.saveSkydiveProSettings(
+            context = getApplication(),
+            cursorSpeed = cursorSpeed,
+            instantTakeoverEnabled = instantTakeoverEnabled,
+            zeroRetentionMode = zeroRetentionMode,
+            guideModeDefault = guideModeDefault,
+            customInstructions = customInstructions,
+        )
+        _snackbarMessage.value = "Skydive A–Z settings saved (${cursorSpeed.label} cursor)."
+    }
+
+    fun saveRoutine(name: String, goal: String, mode: String, scheduleLabel: String) {
+        V4SettingsStore.saveRoutine(getApplication(), name, goal, mode, scheduleLabel)
+        _snackbarMessage.value = "Routine saved!"
+    }
+
+    fun deleteRoutine(id: Long) {
+        V4SettingsStore.deleteRoutine(getApplication(), id)
+        _snackbarMessage.value = "Routine removed."
+    }
+
+    fun runRoutine(routine: SkydiveRoutine) {
+        V4SettingsStore.markRoutineRun(getApplication(), routine.id)
+        val svc = BhaiAccessibilityService.instance
+        if (svc == null) {
+            _pilotCommand.value = routine.goal
+            runPilotCommand(routine.goal)
+            return
+        }
+        if (routine.mode.equals("GUIDE", ignoreCase = true)) {
+            svc.startLiveGuide(routine.goal)
+            _snackbarMessage.value = "Guide Mode started: ${routine.name}"
+        } else {
+            svc.startAutonomousGoal(routine.goal)
+            _snackbarMessage.value = "Running routine: ${routine.name}"
+        }
+    }
+
+    fun pauseOrResumeAutonomous() {
+        val svc = BhaiAccessibilityService.instance ?: return
+        svc.togglePauseResume()
+    }
+
+    fun steerAutonomous(instruction: String) {
+        val clean = instruction.trim()
+        if (clean.isEmpty()) return
+        val svc = BhaiAccessibilityService.instance
+        if (svc == null) {
+            runPilotCommand(clean)
+            return
+        }
+        svc.steerAutonomousGoal(clean)
+        _snackbarMessage.value = "Steering applied!"
+    }
+
+    fun startLiveGuide(goal: String) {
+        val clean = goal.trim()
+        if (clean.isEmpty()) {
+            _snackbarMessage.value = "Enter what you want Guide Mode to point out."
+            return
+        }
+        val svc = BhaiAccessibilityService.instance
+        if (svc == null) {
+            val enabled = BhaiAccessibilityService.refreshConnectionState(getApplication())
+            _snackbarMessage.value = if (enabled) {
+                "BHAI Pilot is already ON — reconnecting. Try again in a moment."
+            } else {
+                "Enable BHAI AGENT Pilot in Accessibility Settings for Live Guide."
+            }
+            return
+        }
+        svc.startLiveGuide(clean)
+        _snackbarMessage.value = "Scanning live screen for Guide hints…"
+    }
+
+    fun dismissLiveGuide() {
+        BhaiAccessibilityService.instance?.dismissLiveGuide()
+    }
+
     fun buildMarkdownTranscript(): String {
         val conv = conversations.value.firstOrNull { it.id == _activeConversationId.value }
         val msgs = messages.value
@@ -1007,9 +1217,20 @@ class BhaiAgentViewModel(application: Application) : AndroidViewModel(applicatio
                     onHeard(transcript)
                     _pilotCommand.value = transcript
                     _pilotPhase.value = PilotPhase.IDLE
-                    _pilotSummary.value = "Autonomous loop started"
-                    _pilotStatusText.value = "Executing \"$transcript\" step by step…"
-                    svc.startAutonomousGoal(transcript)
+                    val v4 = V4SettingsStore.snapshot(getApplication())
+                    if (BhaiAccessibilityService.autonomousState.value.isRunning) {
+                        _pilotSummary.value = "Live steering sent"
+                        _pilotStatusText.value = "Redirecting: \"$transcript\""
+                        svc.steerAutonomousGoal(transcript)
+                    } else if (v4.guideModeDefault) {
+                        _pilotSummary.value = "Live Guide active"
+                        _pilotStatusText.value = "Highlighting hints for \"$transcript\"…"
+                        svc.startLiveGuide(transcript)
+                    } else {
+                        _pilotSummary.value = "Autonomous loop started"
+                        _pilotStatusText.value = "Executing \"$transcript\" step by step…"
+                        svc.startAutonomousGoal(transcript)
+                    }
                     return@launch
                 }
 

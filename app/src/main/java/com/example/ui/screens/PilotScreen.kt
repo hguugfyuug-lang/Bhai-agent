@@ -48,6 +48,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -62,18 +63,24 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AccessibilityNew
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.EditNote
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Loop
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Repeat
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.TouchApp
 import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -128,12 +135,16 @@ import com.example.data.ai.UniversalAiConfig
 import com.example.data.ai.UniversalAiNormalizer
 import com.example.data.local.MissionHistoryEntry
 import com.example.data.local.MissionSpeedPreset
+import com.example.data.local.SkydiveRoutine
+import com.example.data.local.V4Settings
 import com.example.service.AutonomousLogEntry
 import com.example.service.AutonomousUiState
 import com.example.service.OrbApprovalDecision
 import com.example.service.VoiceEngineState
 import com.example.service.VoiceLang
 import com.example.ui.components.AuroraBackdrop
+import com.example.ui.components.PilotSetupChecklistCard
+import com.example.ui.components.SkydiveRoutinesCard
 import com.example.ui.components.StatusPillBadge
 import com.example.ui.components.v2GradientBorder
 import com.example.viewmodel.ApprovalDecision
@@ -204,6 +215,14 @@ fun PilotScreen(
     universalAiConfig: UniversalAiConfig,
     missionHistory: List<MissionHistoryEntry>,
     missionSpeedPreset: MissionSpeedPreset,
+    // v4.0 Phantom controls, Screen Read/Write, Setup Checks & Skydive A-Z Routines
+    v4Settings: V4Settings,
+    routines: List<SkydiveRoutine>,
+    connectedAppsCount: Int,
+    screenReadSnapshot: String,
+    hasMicrophone: Boolean,
+    batteryUnrestricted: Boolean,
+    notificationAccessEnabled: Boolean,
     // Inline Skydive Live Voice state
     voiceState: VoiceEngineState,
     voiceRms: Float,
@@ -214,9 +233,21 @@ fun PilotScreen(
     voiceLang: VoiceLang,
     onStartLiveVoice: () -> Unit,
     onStopLiveVoice: () -> Unit,
+    onRequestMicrophone: () -> Unit,
     onToggleHandsFree: () -> Unit,
     onCycleVoiceLang: () -> Unit,
     onToggleFloatingOrb: (Boolean) -> Unit,
+    onToggleStealth: (Boolean) -> Unit,
+    onToggleDirectAutoSend: (Boolean) -> Unit,
+    onReadActiveScreen: () -> Unit,
+    onWriteActiveScreen: (String, Boolean) -> Unit,
+    onPauseResumeAutonomous: () -> Unit,
+    onSteerAutonomous: (String) -> Unit,
+    onStartLiveGuide: (String) -> Unit,
+    onDismissLiveGuide: () -> Unit,
+    onRunRoutine: (SkydiveRoutine) -> Unit,
+    onSaveRoutine: (String, String, String, String) -> Unit,
+    onDeleteRoutine: (Long) -> Unit,
     onStopAutonomous: () -> Unit,
     onAutonomousApproval: (OrbApprovalDecision) -> Unit,
     onCommandChange: (String) -> Unit,
@@ -234,6 +265,10 @@ fun PilotScreen(
     val context = LocalContext.current
     var showAccessDialog by remember { mutableStateOf(false) }
     var highlightedStep by remember { mutableIntStateOf(1) }
+    var showMoreShortcuts by remember { mutableStateOf(false) }
+    var showRoutinesSection by remember { mutableStateOf(false) }
+    var showReadWriteSection by remember { mutableStateOf(false) }
+    var showScreenshotGuideSection by remember { mutableStateOf(false) }
 
     val guidePhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -283,7 +318,7 @@ fun PilotScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
                                 text = "BHAI PILOT",
@@ -291,14 +326,14 @@ fun PilotScreen(
                                 color = MaterialTheme.colorScheme.onSurface,
                             )
                             StatusPillBadge(
-                                text = if (voiceSessionActive) "LIVE" else "v2.0",
-                                accentColor = if (isListening) MaterialTheme.colorScheme.tertiary
+                                text = if (voiceSessionActive) "LIVE" else if (v4Settings.zeroRetentionMode) "PRIVATE" else "v4.0",
+                                accentColor = if (isListening || v4Settings.zeroRetentionMode) MaterialTheme.colorScheme.tertiary
                                 else MaterialTheme.colorScheme.primary,
                                 showDot = isBusy || voiceSessionActive,
                             )
                         }
                         Text(
-                            text = "Hyperion Edition • Autonomous screen agent",
+                            text = "Phantom Edition • $connectedAppsCount apps connected",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -372,6 +407,30 @@ fun PilotScreen(
                         onTapAccess = { showAccessDialog = true },
                     )
                 }
+
+                // v4.0 Quick Controls Row
+                item {
+                    V4QuickControlsRow(
+                        stealthMode = v4Settings.stealthMode,
+                        directAutoSend = v4Settings.directAutoSend,
+                        autoReplyEnabled = v4Settings.autoReplyEnabled,
+                        onToggleStealth = { onToggleStealth(!v4Settings.stealthMode) },
+                        onToggleDirectAutoSend = { onToggleDirectAutoSend(!v4Settings.directAutoSend) },
+                        onOpenInboxBot = onOpenAiSettings,
+                    )
+                }
+
+                // Guided One-Time Setup Checklist with Battery-Saver check (auto-collapses once ready)
+                item {
+                    PilotSetupChecklistCard(
+                        hasAccessibility = hasAccessibility,
+                        hasMicrophone = hasMicrophone,
+                        batteryUnrestricted = batteryUnrestricted,
+                        notificationAccessEnabled = notificationAccessEnabled,
+                        onRequestMicrophone = onRequestMicrophone,
+                        onOpenAccessibility = { showAccessDialog = true },
+                    )
+                }
             // Skydive Inline Live Voice Orb Cockpit
             item {
                 SkydiveLiveVoiceCockpit(
@@ -405,18 +464,78 @@ fun PilotScreen(
                 )
             }
 
-            // Live Autonomous Floating Orb Loop Card (synced with overlay pill)
+            // Live Autonomous Floating Orb Loop Card (hidden in Stealth Mode unless user input is needed)
             item {
-                AnimatedVisibility(
-                    visible = autonomousState.isRunning ||
+                val showFullLoopCard = (!v4Settings.stealthMode || autonomousState.awaitingUserInput) &&
+                    (autonomousState.isRunning ||
                         autonomousState.awaitingApproval ||
-                        autonomousState.logs.isNotEmpty(),
-                ) {
-                    AutonomousLiveLoopCard(
-                        state = autonomousState,
-                        onStop = onStopAutonomous,
-                        onApproval = onAutonomousApproval,
-                    )
+                        autonomousState.logs.isNotEmpty())
+                val showStealthPill = v4Settings.stealthMode &&
+                    autonomousState.isRunning &&
+                    !autonomousState.awaitingUserInput
+
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AnimatedVisibility(visible = showStealthPill) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(999.dp))
+                                .clickable { onToggleStealth(false) }
+                                .testTag("stealth_running_pill"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.VisibilityOff,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "Stealth active • Tap to show steps",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                Text(
+                                    text = "Show",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showFullLoopCard) {
+                        AutonomousLiveLoopCard(
+                            state = autonomousState,
+                            onStop = onStopAutonomous,
+                            onApproval = onAutonomousApproval,
+                        )
+                    }
+
+                    // Skydive Live Co-Pilot Steering & Pause/Resume bar (always reachable mid-task!)
+                    AnimatedVisibility(visible = autonomousState.isRunning || autonomousState.isGuideActive) {
+                        SkydiveCoPilotBar(
+                            isRunning = autonomousState.isRunning,
+                            isPaused = autonomousState.isPaused,
+                            isGuideActive = autonomousState.isGuideActive,
+                            onPauseResume = onPauseResumeAutonomous,
+                            onSteer = onSteerAutonomous,
+                            onStop = if (autonomousState.isGuideActive) onDismissLiveGuide else onStopAutonomous,
+                        )
+                    }
                 }
             }
 
@@ -556,60 +675,30 @@ fun PilotScreen(
                             contentDescription = if (isBusy) "Stop Pilot" else "Run Pilot",
                         )
                     }
-                }
-            }
 
-            // Step Budget Selector (v2.0)
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Speed,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "Step Budget",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.weight(1f))
-                    MissionSpeedPreset.entries.forEach { preset ->
-                        val selected = missionSpeedPreset == preset
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                            border = BorderStroke(
-                                1.dp,
-                                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
-                                else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                    if (!isBusy) {
+                        FilledIconButton(
+                            onClick = {
+                                onStartLiveGuide(pilotCommand.ifBlank { "Show me the main buttons on this screen" })
+                            },
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.2f),
+                                contentColor = MaterialTheme.colorScheme.tertiary,
                             ),
                             modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .clip(RoundedCornerShape(999.dp))
-                                .clickable { onSelectSpeedPreset(preset) }
-                                .testTag("speed_preset_${preset.id}"),
+                                .size(50.dp)
+                                .testTag("pilot_live_guide_button"),
                         ) {
-                            Text(
-                                text = preset.label,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                ),
-                                color = if (selected) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            Icon(
+                                imageVector = Icons.Outlined.TouchApp,
+                                contentDescription = "Live Guide Mode on screen",
                             )
                         }
                     }
                 }
             }
 
-            // 2x2 Bento Quick Command Grid (v2.0)
+            // 2x2 Bento Quick Command Grid (Clean primary quick actions)
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
@@ -662,61 +751,11 @@ fun PilotScreen(
                             },
                         )
                     }
-
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(SECONDARY_PRESETS, key = { it.label }) { preset ->
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .clickable(enabled = !isBusy) {
-                                        onCommandChange(preset.command)
-                                        onRunCommand(preset.command)
-                                    },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = preset.icon,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Text(
-                                        text = preset.label,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
             }
 
-            // Recent Missions (1-Tap Replay) — v2.0
-            if (missionHistory.isNotEmpty()) {
-                item {
-                    MissionHistoryCard(
-                        entries = missionHistory.take(5),
-                        enabled = !isBusy,
-                        onReplay = { goal ->
-                            onCommandChange(goal)
-                            onRunCommand(goal)
-                        },
-                        onClear = onClearMissionHistory,
-                    )
-                }
-            }
-
-            // Live Action Execution Timeline
-            if (pilotSteps.isNotEmpty()) {
+            // Live Action Execution Timeline (only when Stealth Mode is OFF)
+            if (pilotSteps.isNotEmpty() && !v4Settings.stealthMode) {
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -739,27 +778,191 @@ fun PilotScreen(
                 }
             }
 
-            // Skydive Visual Screen Guide
+            // Collapsible Tools Divider Label
             item {
-                ScreenGuideCard(
-                    imageUri = guideImageUri,
-                    goal = guideGoal,
-                    result = guideResult,
-                    isLoading = isGuiding,
-                    highlightedStep = highlightedStep,
-                    onPickImage = {
-                        guidePhotoPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                        )
-                    },
-                    onClearImage = { onPickGuideImage(null) },
-                    onGoalChange = onGuideGoalChange,
-                    onAnalyze = onAnalyzeScreenshot,
-                    onSelectAnnotation = { stepNum, spokenText ->
-                        highlightedStep = stepNum
-                        onSpeakText(spokenText)
-                    },
+                Text(
+                    text = "TOOLS",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 4.dp, top = 2.dp),
                 )
+            }
+
+            // Collapsible: More Shortcuts & Step Budget
+            item {
+                CollapsibleToolSection(
+                    title = "Step Budget & Shortcuts",
+                    subtitle = "Limit: ${missionSpeedPreset.label} • ${SECONDARY_PRESETS.size} quick presets",
+                    icon = Icons.Outlined.Speed,
+                    expanded = showMoreShortcuts,
+                    testTag = "section_shortcuts_toggle",
+                    onToggle = { showMoreShortcuts = !showMoreShortcuts },
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Step Budget",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.weight(1f))
+                            MissionSpeedPreset.entries.forEach { preset ->
+                                val selected = missionSpeedPreset == preset
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                                        else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                                    ),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onSelectSpeedPreset(preset) }
+                                        .testTag("speed_preset_${preset.id}"),
+                                ) {
+                                    Text(
+                                        text = preset.label,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        ),
+                                        color = if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    )
+                                }
+                            }
+                        }
+
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(SECONDARY_PRESETS, key = { it.label }) { preset ->
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .clickable(enabled = !isBusy) {
+                                            onCommandChange(preset.command)
+                                            onRunCommand(preset.command)
+                                        },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = preset.icon,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = preset.label,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collapsible: Routines & Recent Missions
+            item {
+                val historyCount = if (v4Settings.zeroRetentionMode) 0 else missionHistory.size
+                CollapsibleToolSection(
+                    title = "Routines & Recent Runs",
+                    subtitle = "${routines.size} routines • $historyCount history",
+                    icon = Icons.Outlined.Repeat,
+                    expanded = showRoutinesSection,
+                    testTag = "section_routines_toggle",
+                    onToggle = { showRoutinesSection = !showRoutinesSection },
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        SkydiveRoutinesCard(
+                            routines = routines,
+                            lastCompletedGoal = autonomousState.lastCompletedGoal,
+                            enabled = !isBusy,
+                            onRunRoutine = onRunRoutine,
+                            onSaveRoutine = onSaveRoutine,
+                            onDeleteRoutine = onDeleteRoutine,
+                        )
+                        if (missionHistory.isNotEmpty() && !v4Settings.zeroRetentionMode) {
+                            MissionHistoryCard(
+                                entries = missionHistory.take(5),
+                                enabled = !isBusy,
+                                onReplay = { goal ->
+                                    onCommandChange(goal)
+                                    onRunCommand(goal)
+                                },
+                                onClear = onClearMissionHistory,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Collapsible: Screen Read & Write Console
+            item {
+                CollapsibleToolSection(
+                    title = "Screen Read & Write",
+                    subtitle = if (hasAccessibility) "Read live text or type directly into open apps" else "Needs Accessibility Pilot",
+                    icon = Icons.Outlined.EditNote,
+                    expanded = showReadWriteSection,
+                    testTag = "section_read_write_toggle",
+                    onToggle = { showReadWriteSection = !showReadWriteSection },
+                ) {
+                    ScreenReadWriteCard(
+                        hasAccessibility = hasAccessibility,
+                        snapshot = screenReadSnapshot,
+                        onReadScreen = onReadActiveScreen,
+                        onWriteScreen = onWriteActiveScreen,
+                        onOpenAccessibility = { showAccessDialog = true },
+                    )
+                }
+            }
+
+            // Collapsible: Screenshot Visual Guide
+            item {
+                CollapsibleToolSection(
+                    title = "Screenshot Guide",
+                    subtitle = "Highlight tap targets on any picked screenshot",
+                    icon = Icons.Outlined.TouchApp,
+                    expanded = showScreenshotGuideSection,
+                    testTag = "section_screenshot_guide_toggle",
+                    onToggle = { showScreenshotGuideSection = !showScreenshotGuideSection },
+                ) {
+                    ScreenGuideCard(
+                        imageUri = guideImageUri,
+                        goal = guideGoal,
+                        result = guideResult,
+                        isLoading = isGuiding,
+                        highlightedStep = highlightedStep,
+                        onPickImage = {
+                            guidePhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        },
+                        onClearImage = { onPickGuideImage(null) },
+                        onGoalChange = onGuideGoalChange,
+                        onAnalyze = onAnalyzeScreenshot,
+                        onSelectAnnotation = { stepNum, spokenText ->
+                            highlightedStep = stepNum
+                            onSpeakText(spokenText)
+                        },
+                    )
+                }
             }
 
             item { Spacer(Modifier.height(16.dp)) }
@@ -821,18 +1024,35 @@ fun PilotScreen(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        showAccessDialog = false
-                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                    },
-                ) {
-                    Text(if (hasAccessibility) "Manage Settings" else "Open Settings")
+                if (hasAccessibility) {
+                    Button(onClick = { showAccessDialog = false }) {
+                        Text("Done")
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            showAccessDialog = false
+                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        },
+                    ) {
+                        Text("Open Settings")
+                    }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showAccessDialog = false }) {
-                    Text("Close")
+                if (hasAccessibility) {
+                    TextButton(
+                        onClick = {
+                            showAccessDialog = false
+                            context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        },
+                    ) {
+                        Text("Settings")
+                    }
+                } else {
+                    TextButton(onClick = { showAccessDialog = false }) {
+                        Text("Close")
+                    }
                 }
             },
         )
@@ -2051,3 +2271,378 @@ private fun ScreenGuideCard(
         }
     }
 }
+
+@Composable
+private fun V4QuickControlsRow(
+    stealthMode: Boolean,
+    directAutoSend: Boolean,
+    autoReplyEnabled: Boolean,
+    onToggleStealth: () -> Unit,
+    onToggleDirectAutoSend: () -> Unit,
+    onOpenInboxBot: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        V4QuickPill(
+            label = if (stealthMode) "STEALTH ON" else "STEPS ON",
+            icon = if (stealthMode) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+            active = stealthMode,
+            accent = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("quick_stealth_pill"),
+            onClick = onToggleStealth,
+        )
+        V4QuickPill(
+            label = if (directAutoSend) "AUTO-SEND" else "ASK FIRST",
+            icon = Icons.AutoMirrored.Filled.Send,
+            active = directAutoSend,
+            accent = MaterialTheme.colorScheme.tertiary,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("quick_autosend_pill"),
+            onClick = onToggleDirectAutoSend,
+        )
+        V4QuickPill(
+            label = if (autoReplyEnabled) "BOT ON" else "INBOX BOT",
+            icon = Icons.Outlined.NotificationsActive,
+            active = autoReplyEnabled,
+            accent = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("quick_inbox_bot_pill"),
+            onClick = onOpenInboxBot,
+        )
+    }
+}
+
+@Composable
+private fun V4QuickPill(
+    label: String,
+    icon: ImageVector,
+    active: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = if (active) accent.copy(alpha = 0.16f)
+        else MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+        border = BorderStroke(
+            1.dp,
+            if (active) accent.copy(alpha = 0.7f)
+            else MaterialTheme.colorScheme.outline.copy(alpha = 0.38f),
+        ),
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (active) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = if (active) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ScreenReadWriteCard(
+    hasAccessibility: Boolean,
+    snapshot: String,
+    onReadScreen: () -> Unit,
+    onWriteScreen: (String, Boolean) -> Unit,
+    onOpenAccessibility: () -> Unit,
+) {
+    var writeDraft by remember { mutableStateOf("") }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+        border = BorderStroke(1.dp, v2GradientBorder()),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.EditNote,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Column {
+                        Text(
+                            text = "Screen Read & Write",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "Read live text or write directly into any open app field",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = if (hasAccessibility) onReadScreen else onOpenAccessibility,
+                    modifier = Modifier.testTag("read_active_screen_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Visibility,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(if (hasAccessibility) "Read" else "Enable")
+                }
+            }
+
+            if (snapshot.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = snapshot,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 6,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = writeDraft,
+                onValueChange = { writeDraft = it },
+                placeholder = { Text("Text to write into the active screen field…") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("screen_write_input"),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onWriteScreen(writeDraft, false)
+                    },
+                    enabled = writeDraft.isNotBlank(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("screen_write_only_button"),
+                ) {
+                    Icon(Icons.Outlined.EditNote, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Write")
+                }
+                Button(
+                    onClick = {
+                        onWriteScreen(writeDraft, true)
+                        writeDraft = ""
+                    },
+                    enabled = writeDraft.isNotBlank(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("screen_write_send_button"),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Send")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SkydiveCoPilotBar(
+    isRunning: Boolean,
+    isPaused: Boolean,
+    isGuideActive: Boolean,
+    onPauseResume: () -> Unit,
+    onSteer: (String) -> Unit,
+    onStop: () -> Unit,
+) {
+    var steerText by remember { mutableStateOf("") }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+        border = BorderStroke(
+            1.dp,
+            if (isPaused) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                StatusPillBadge(
+                    text = when {
+                        isGuideActive -> "GUIDE ACTIVE"
+                        isPaused -> "PAUSED • TAKEOVER"
+                        else -> "CO-PILOT LIVE"
+                    },
+                    accentColor = if (isPaused) MaterialTheme.colorScheme.secondary
+                    else MaterialTheme.colorScheme.primary,
+                    showDot = true,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (isRunning) {
+                        OutlinedButton(
+                            onClick = onPauseResume,
+                            modifier = Modifier.testTag("copilot_pause_resume_button"),
+                        ) {
+                            Text(if (isPaused) "Resume" else "Pause")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onStop,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.testTag("copilot_stop_button"),
+                    ) {
+                        Text(if (isGuideActive) "Close" else "Stop")
+                    }
+                }
+            }
+            if (isRunning) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = steerText,
+                        onValueChange = { steerText = it },
+                        placeholder = { Text("Steer mid-task (e.g., \"No, open Messenger instead\")…") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("copilot_steer_input"),
+                    )
+                    Button(
+                        onClick = {
+                            onSteer(steerText)
+                            steerText = ""
+                        },
+                        enabled = steerText.isNotBlank(),
+                        modifier = Modifier.testTag("copilot_steer_send_button"),
+                    ) {
+                        Text("Steer")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleToolSection(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    expanded: Boolean,
+    testTag: String,
+    onToggle: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clip(RoundedCornerShape(18.dp))
+                .clickable(onClick = onToggle)
+                .testTag(testTag),
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.84f),
+            border = BorderStroke(
+                1.dp,
+                if (expanded) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+                else MaterialTheme.colorScheme.outline.copy(alpha = 0.36f),
+            ),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (expanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(19.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                    contentDescription = if (expanded) "Collapse $title" else "Expand $title",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        AnimatedVisibility(visible = expanded) {
+            content()
+        }
+    }
+}
+
+
+

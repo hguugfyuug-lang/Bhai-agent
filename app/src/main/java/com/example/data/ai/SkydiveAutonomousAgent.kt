@@ -26,8 +26,8 @@ import org.json.JSONObject
 import java.io.IOException
 
 private const val TAG = "SkydiveAutonomous"
-private const val PRIMARY_TIMEOUT_MS = 22_000L
-private const val FALLBACK_TIMEOUT_MS = 32_000L
+private const val PRIMARY_TIMEOUT_MS = 14_000L
+private const val FALLBACK_TIMEOUT_MS = 18_000L
 
 private val TRANSIENT_HTTP_REGEX = Regex("\\b(?:404|429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -41,11 +41,19 @@ enum class AutonomousActionType {
     OPEN_APP,
     CLICK_NODE,
     TAP_COORDS,
+    LONG_PRESS,
+    DRAG_DROP,
     TYPE_TEXT,
+    COPY_FOCUSED_TEXT,
+    PASTE_CLIPBOARD,
     SCROLL_DOWN,
     SCROLL_UP,
+    SWIPE_LEFT,
+    SWIPE_RIGHT,
     PRESS_BACK,
     PRESS_HOME,
+    OPEN_RECENTS,
+    OPEN_NOTIFICATIONS,
     PRESS_ENTER,
     PLAY_STORE_SEARCH,
     WEB_SEARCH,
@@ -61,6 +69,19 @@ enum class AutonomousActionType {
     DONE,
 }
 
+data class LiveGuideAnnotation(
+    val stepNumber: Int,
+    val label: String,
+    val instruction: String,
+    val xPercent: Float,
+    val yPercent: Float,
+)
+
+data class LiveGuideResponse(
+    val summary: String,
+    val annotations: List<LiveGuideAnnotation>,
+)
+
 data class NextAutonomousAction(
     val action: AutonomousActionType,
     val statusLabel: String,
@@ -71,6 +92,8 @@ data class NextAutonomousAction(
     val value: String = "",
     val xPercent: Float = 0.5f,
     val yPercent: Float = 0.5f,
+    val endXPercent: Float = 0.5f,
+    val endYPercent: Float = 0.5f,
     val pressEnter: Boolean = false,
     val requiresApproval: Boolean = false,
     val memoryNote: String = "",
@@ -96,12 +119,32 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
             "nodeId" to Schema.integer(description = "Exact numeric id from the screen element list for CLICK_NODE/TYPE_TEXT, or -1 if unused"),
             "target" to Schema.string(description = "App name, button text, settings section, alarm time, or phone number"),
             "value" to Schema.string(description = "Text to type, search query, URL, SMS body, or alarm label"),
-            "xPercent" to Schema.double(description = "Screen X 0.0-1.0 for TAP_COORDS fallback"),
-            "yPercent" to Schema.double(description = "Screen Y 0.0-1.0 for TAP_COORDS fallback"),
+            "xPercent" to Schema.double(description = "Screen X 0.0-1.0 for TAP_COORDS/LONG_PRESS/DRAG_DROP start"),
+            "yPercent" to Schema.double(description = "Screen Y 0.0-1.0 for TAP_COORDS/LONG_PRESS/DRAG_DROP start"),
+            "endXPercent" to Schema.double(description = "Screen end X 0.0-1.0 for DRAG_DROP destination"),
+            "endYPercent" to Schema.double(description = "Screen end Y 0.0-1.0 for DRAG_DROP destination"),
             "pressEnter" to Schema.boolean(description = "For TYPE_TEXT, true to submit/search immediately after typing"),
             "requiresApproval" to Schema.boolean(description = "True ONLY for the final irreversible action: tapping Send to send a message, placing a phone call, deleting files, buying/paying, or agreeing to create an account. NEVER true for opening apps, navigating, searching, reading, typing a draft, or downloading free apps!"),
             "memoryNote" to Schema.string(description = "Updated short working memory of facts found so far (e.g., person name, incoming message text, planned reply, app download %, account step reached). Keep under 200 chars."),
             "planStepNumber" to Schema.integer(description = "1-based index of the active step in the MISSION PLAN list that this action is executing."),
+        ),
+    )
+
+    private val liveGuideSchema = Schema.obj(
+        properties = mapOf(
+            "summary" to Schema.string(description = "Short 1-line explanation of where the user needs to tap, in the user's language."),
+            "annotations" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "stepNumber" to Schema.integer(description = "1-based order"),
+                        "label" to Schema.string(description = "Short button/element label (2-4 words)"),
+                        "instruction" to Schema.string(description = "Crisp hint explaining what to do here"),
+                        "xPercent" to Schema.double(description = "Center X 0.05..0.95 of the target element on screen"),
+                        "yPercent" to Schema.double(description = "Center Y 0.05..0.95 of the target element on screen"),
+                    ),
+                ),
+                description = "1 to 5 visual highlight callouts pointing directly at elements on the current screen.",
+            ),
         ),
     )
 
@@ -132,7 +175,7 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
         )
 
     private val primaryStepModel by lazy {
-        buildModel("gemini-helium", ThinkingLevel.LOW, nextActionSchema)
+        buildModel("gemini-helium", ThinkingLevel.MINIMAL, nextActionSchema)
     }
     private val fallbackStepModel by lazy {
         buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, nextActionSchema)
@@ -148,6 +191,12 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
     }
     private val fallbackPlanModel by lazy {
         buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, missionPlanSchema)
+    }
+    private val primaryGuideModel by lazy {
+        buildModel("gemini-helium", ThinkingLevel.MINIMAL, liveGuideSchema)
+    }
+    private val fallbackGuideModel by lazy {
+        buildModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, liveGuideSchema)
     }
 
     private fun isNonTransientMessage(raw: String): Boolean {
@@ -329,6 +378,10 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
         scratchpad: String = "",
         recoveryHint: String = "",
         missionPlan: List<String> = emptyList(),
+        installedApps: List<String> = emptyList(),
+        directAutoSend: Boolean = true,
+        liveSteeringNote: String = "",
+        customInstructions: String = "",
     ): NextAutonomousAction {
         val historyBlock = if (history.isEmpty()) "None yet."
         else history.takeLast(12).joinToString("\n") { "- $it" }
@@ -362,49 +415,53 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
             "No screenshot image is available for this screen (e.g., protected/secure screen or older Android). Rely carefully on the live element list below."
         }
 
+        val installedBlock = if (installedApps.isEmpty()) "Unknown." else installedApps.take(40).joinToString(", ")
+        val sendApprovalRule = if (directAutoSend) {
+            "DIRECT AUTO-SEND IS ON: Do NOT set requiresApproval=true for sending messages, replying, tapping Send, or normal app navigation! Execute immediately. ONLY use ASK_USER when the screen asks for a SECRET PASSWORD, OTP verification code, CAPTCHA, or payment PIN that only the user knows."
+        } else {
+            "Set requiresApproval=true ONLY on the final Send tap / irreversible action (not for opening apps, navigating, searching, reading, or drafting!)."
+        }
+
+        val steeringBlock = if (liveSteeringNote.isBlank()) "" else {
+            "\n⚡ LIVE MID-TASK STEERING FROM USER (HIGHEST PRIORITY — OBEY IMMEDIATELY):\n\"$liveSteeringNote\"\n"
+        }
+        val customRulesBlock = if (customInstructions.isBlank()) "" else {
+            "\nUSER CUSTOM AGENT RULES:\n$customInstructions\n"
+        }
+
         val prompt = """
-            You are BHAI AGENT Pilot — an autonomous Android phone-use agent inspired by Skydive, built by Developer Saidul.
-            You operate in a strict OBSERVE -> THINK -> ACT -> RE-OBSERVE loop: execute ONE step, inspect the brand-new screen on the next turn, think carefully about what is actually visible, and proceed step by step until the goal is completed.$recoveryBlock
+            You are BHAI AGENT v4.0 Phantom — an ultra-fast, Skydive-class autonomous Android phone-use agent built by Developer Saidul.
+            Operate in a tight OBSERVE -> THINK -> ACT -> RE-OBSERVE loop: carefully identify EVERY visible app element, button, icon, text field, and coordinate FIRST so you make ZERO wrong taps, then execute ONE crisp step.$recoveryBlock$steeringBlock$customRulesBlock
 
             $visionHint
 
             USER GOAL: "$goal"
             STEP: $stepNumber of $maxSteps
             CURRENT FOREGROUND APP PACKAGE: $activePackage
-            WORKING MEMORY (facts discovered in earlier steps): $scratchBlock
+            CONNECTED PHONE APPS: $installedBlock
+            WORKING MEMORY: $scratchBlock
 
-            MISSION PLAN (set planStepNumber to the 1-based milestone you are actively working on):
+            MISSION PLAN (set planStepNumber to active 1-based milestone):
             $planBlock
 
             PREVIOUS ACTIONS TAKEN:
             $historyBlock
 
-            LIVE VISIBLE SCREEN ELEMENTS (id | type | flags | label | (x%,y%)):
+            LIVE VISIBLE SCREEN MAP (id | type #viewId | flags | label | (x%,y%)):
             $screenElementsText
 
-            MULTI-STEP EXECUTION RULES:
-            1. ALWAYS fill "thought" with 1 short, clear sentence describing what you SEE on the current screen (e.g., "I see Play Store search results with Telegram and an Install button.") and why you picked this exact next step.
-            2. Choose EXACTLY ONE next action that moves toward the user's goal.
-            3. Prefer CLICK_NODE or TYPE_TEXT using the exact numeric nodeId from the list above. Use TAP_COORDS (xPercent, yPercent from 0.0 to 1.0 using what you see in the screenshot!) if an icon/button has no nodeId or a previous CLICK_NODE had no effect.
-            4. APP SEARCH & DOWNLOAD / INSTALL (Play Store):
-               - Use PLAY_STORE_SEARCH with value="<app name>" to jump straight into Google Play Store search results (or OPEN_APP "Play Store" -> search).
-               - Inspect the live screenshot carefully: skip "Sponsored" ads unless asked, match the exact app name/developer, and tap the app card or its "Install" button.
-               - While downloading/installing ("Pending", percentage "%", "Installing...", "Cancel" visible on screen), return action=WAIT and write the current progress in memoryNote so on the next turn you look at the screen again until "Open" or "Uninstall" appears!
-               - Once installed (button says "Open" / "Installed"), return action=DONE (or tap "Open" first if the user asked to open it after downloading).
-            5. NEW ACCOUNT CREATION / SIGN-UP & MULTI-SCREEN SETUP (e.g., new Facebook ID):
-               - Walk patiently screen by screen: OPEN_APP "Facebook" -> tap "Create new account" / "Get started" -> Name -> Birthday -> Gender -> Phone/Email -> Password -> Terms -> OTP/Verification -> Profile setup.
-               - Fill ONLY details the user actually provided! NEVER invent or guess a password, real phone number, email address, birthday, or verification code.
-               - Whenever the screen asks for missing personal info, a SECRET PASSWORD, an OTP/confirmation code, a CAPTCHA, or profile photo selection, return action=ASK_USER with a clear, friendly spokenNote telling the user what to enter on this screen and then tap Resume (in the user's language: English, Bangla, or Banglish)! The agent will stay right on this screen, wait for the user, and resume automatically from the next screen!
-               - Before tapping the final account-creation agreement ("I agree" / "Sign up" / "Create account"), set requiresApproval=true so the user confirms.
-               - After OTP/account creation, continue helping through setup screens (Skip/Next/Continue) if requested until the home screen/profile is ready.
-            6. CROSS-APP MESSAGING (e.g., "Open Facebook, go to Messages, reply to Rahim"):
-               - OPEN_APP "Facebook" -> tap Messenger/Messages icon -> find or search "Rahim" -> read incoming messages & save in memoryNote -> tap input box -> TYPE_TEXT reply (pressEnter=false).
-               - Set requiresApproval=true ONLY on the final Send tap (not for opening apps, navigating, searching, reading, or drafting!).
-               - If the user didn't give exact reply words, compose a polite short reply matching the incoming message language.
-            7. If a previous action failed or didn't change the screen, troubleshoot and try an alternate route (dismiss popups, TAP_COORDS using the screenshot position, SCROLL_DOWN/UP, PRESS_BACK, Search, or alternate app/URL).
-            8. Always preserve key facts in memoryNote (progress %, contact name, incoming msg, draft text, sign-up step reached).
-            9. Once the goal is visibly finished on screen, return action=DONE with a friendly 1-sentence spokenNote in the user's language.
-            10. Keep user-facing spokenNote short, warm, and in the user's language (English, Bangla, or Banglish).
+            v4.0 EXECUTION RULES:
+            1. Fill "thought" with 1 ultra-short sentence noting what is actually on screen and why this action is accurate.
+            2. Choose EXACTLY ONE next action that directly advances the goal.
+            3. Prefer CLICK_NODE or TYPE_TEXT using exact numeric nodeId from the screen map. Match #viewId (e.g., #send_button, #composer, #search_bar), className, and flags (focused, selected, checked, PWD) together with the attached screenshot so you NEVER tap the wrong button. Use TAP_COORDS (0.0..1.0) only if no matching nodeId exists or a prior CLICK_NODE failed.
+            4. Never type passwords or OTPs when a field has flag PWD — use ASK_USER immediately so the user enters it safely.
+            5. APP DISCOVERY & LAUNCHING: You are connected to all apps in CONNECTED PHONE APPS. Use OPEN_APP with the exact app label (or PLAY_STORE_SEARCH to install missing apps). Wait while Play Store downloads/installs.
+            6. SCREEN READING & WRITING: Read visible chats/forms carefully into memoryNote before typing. For TYPE_TEXT, pass the exact text to write and pressEnter=true if it is a search box or chat send-on-enter field.
+            7. ACCOUNT SETUP / MULTI-SCREEN FORMS: Fill ONLY details given by the user. Never invent passwords, OTPs, emails, or phone numbers — return ASK_USER so the user can enter secrets and tap Resume.
+            8. MESSAGING & AUTO-SEND: $sendApprovalRule
+            9. If no reply text was specified, write a short natural message matching the incoming language (Bangla/Banglish/English).
+            10. If stuck or previous tap didn't change the screen, recover immediately (dismiss popup, TAP_COORDS, SCROLL_DOWN/UP, PRESS_BACK, or alternate app/URL).
+            11. Return action=DONE as soon as the goal is visibly complete. Keep spokenNote very short and natural in the user's language.
         """.trimIndent()
 
         val ctx = context
@@ -418,7 +475,7 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
                 val res = UniversalAiClient.generateWithFailover(
                     context = ctx,
                     config = cfg,
-                    systemInstruction = "Return strictly valid JSON with keys: action, statusLabel, thought, spokenNote, nodeId, target, value, xPercent, yPercent, pressEnter, requiresApproval, memoryNote, planStepNumber.",
+                    systemInstruction = "Return strictly valid JSON with keys: action, statusLabel, thought, spokenNote, nodeId, target, value, xPercent, yPercent, endXPercent, endYPercent, pressEnter, requiresApproval, memoryNote, planStepNumber.",
                     userPrompt = prompt,
                     imageJpegBytes = screenJpegBytes,
                     jsonMode = true,
@@ -464,10 +521,100 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
             value = obj.optString("value", "").trim(),
             xPercent = obj.optDouble("xPercent", 0.5).toFloat().coerceIn(0.03f, 0.97f),
             yPercent = obj.optDouble("yPercent", 0.5).toFloat().coerceIn(0.03f, 0.97f),
+            endXPercent = obj.optDouble("endXPercent", 0.5).toFloat().coerceIn(0.03f, 0.97f),
+            endYPercent = obj.optDouble("endYPercent", 0.5).toFloat().coerceIn(0.03f, 0.97f),
             pressEnter = obj.optBoolean("pressEnter", false),
             requiresApproval = autoSensitive || obj.optBoolean("requiresApproval", false),
             memoryNote = obj.optString("memoryNote", "").trim().take(240),
             planStepNumber = obj.optInt("planStepNumber", 1).coerceAtLeast(1),
         )
+    }
+
+    /**
+     * Skydive Live Guide Mode:
+     * Analyzes the active live Android screen and returns glowing pointer/circle callouts
+     * to draw directly over ANY open app (teaching mode before acting).
+     */
+    suspend fun generateLiveScreenGuide(
+        goal: String,
+        activePackage: String,
+        screenElementsText: String,
+        screenJpegBytes: ByteArray? = null,
+    ): LiveGuideResponse {
+        val prompt = """
+            You are Skydive-style Live Guide Mode inside BHAI AGENT v4.0.
+            Do NOT act — instead point the user directly to where to tap or look on the CURRENT screen to accomplish their goal.
+            Return strictly JSON {"summary":"...","annotations":[{"stepNumber":1,"label":"...","instruction":"...","xPercent":0.5,"yPercent":0.5}]}.
+            Provide 1 to 5 crisp annotations matching the exact (x%,y%) coordinates from the screen map or screenshot.
+            Match the user's language (English, Bangla, or Banglish).
+
+            USER QUESTION / GOAL: "$goal"
+            FOREGROUND APP: $activePackage
+            LIVE SCREEN MAP:
+            $screenElementsText
+        """.trimIndent()
+
+        val ctx = context
+        val json = if (ctx != null) {
+            val cfg = AiConfigDataStore.getInstance(ctx).getConfig()
+            val cleanKey = UniversalAiNormalizer.sanitizeApiKey(cfg.apiKey)
+            if (!FirebaseSafetyHelper.isOnline(ctx)) {
+                throw FriendlyAiException("ইন্টারনেট সংযোগ নেই।")
+            }
+            if (cleanKey.isNotBlank()) {
+                val res = UniversalAiClient.generateWithFailover(
+                    context = ctx,
+                    config = cfg,
+                    systemInstruction = "Return valid JSON only.",
+                    userPrompt = prompt,
+                    imageJpegBytes = screenJpegBytes,
+                    jsonMode = true,
+                    maxTokens = 900,
+                )
+                UniversalAiClient.stripJsonFences(res.text)
+            } else if (!FirebaseSafetyHelper.isFirebaseAvailable(ctx)) {
+                throw FriendlyAiException("Guide Mode-এর জন্য Studio ট্যাবে API Key দিন।")
+            } else {
+                val pc = content {
+                    if (screenJpegBytes != null && screenJpegBytes.isNotEmpty()) {
+                        inlineData(screenJpegBytes, "image/jpeg")
+                    }
+                    text(prompt)
+                }
+                runWithFallback(primaryGuideModel, fallbackGuideModel, pc)
+            }
+        } else {
+            val pc = content {
+                if (screenJpegBytes != null && screenJpegBytes.isNotEmpty()) {
+                    inlineData(screenJpegBytes, "image/jpeg")
+                }
+                text(prompt)
+            }
+            runWithFallback(primaryGuideModel, fallbackGuideModel, pc)
+        }
+
+        if (json.isBlank()) {
+            return LiveGuideResponse(summary = "Could not detect elements on this screen.", annotations = emptyList())
+        }
+        val obj = JSONObject(json)
+        val summary = obj.optString("summary", "Follow the glowing markers on screen.").trim()
+        val arr = obj.optJSONArray("annotations")
+        val list = buildList {
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        LiveGuideAnnotation(
+                            stepNumber = o.optInt("stepNumber", i + 1),
+                            label = o.optString("label", "Step ${i + 1}").trim().take(28),
+                            instruction = o.optString("instruction", "").trim().take(120),
+                            xPercent = o.optDouble("xPercent", 0.5).toFloat().coerceIn(0.06f, 0.94f),
+                            yPercent = o.optDouble("yPercent", 0.5).toFloat().coerceIn(0.08f, 0.90f),
+                        ),
+                    )
+                }
+            }
+        }.take(5)
+        return LiveGuideResponse(summary = summary, annotations = list)
     }
 }

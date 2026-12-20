@@ -277,8 +277,8 @@ fun ChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Image(
-                            painter = painterResource(id = R.drawable.img_v2_core_emblem_1797672126809),
-                            contentDescription = "BHAI AGENT v2.0 emblem",
+                            painter = painterResource(id = R.drawable.ic_v4_launcher_logo_1797788036866),
+                            contentDescription = "BHAI AGENT v4.0 logo",
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(CircleShape)
@@ -291,7 +291,7 @@ fun ChatScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Text(
-                                    text = "BHAI v2.0",
+                                    text = "BHAI v4.0",
                                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
@@ -1076,7 +1076,7 @@ private fun AgentMessageCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.img_v2_core_emblem_1797672126809),
+                    painter = painterResource(id = R.drawable.ic_v4_launcher_logo_1797788036866),
                     contentDescription = null,
                     modifier = Modifier
                         .size(22.dp)

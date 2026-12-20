@@ -12,6 +12,8 @@ import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.data.ai.ElevenLabsTtsClient
+import com.example.data.local.V4SettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -470,6 +472,7 @@ class SkydiveVoiceController(
 
     fun stopSpeakingOnly() {
         isSpeakingFlag = false
+        ElevenLabsTtsClient.stopPlayback()
         mainHandler.post {
             tts?.stop()
             _rmsLevel.value = 0f
@@ -482,18 +485,62 @@ class SkydiveVoiceController(
     }
 
     fun speak(rawText: String) {
+        val clean = rawText
+            .replace(Regex("```[\\s\\S]*?```"), " Code snippet shown on screen. ")
+            .replace(Regex("[*_#`]"), "")
+            .trim()
+            .take(1500)
+        if (clean.isEmpty() || isDestroyed) return
+
+        val v4 = V4SettingsStore.snapshot(context)
+        if (v4.elevenLabsEnabled && v4.elevenLabsApiKey.isNotBlank()) {
+            scope.launch {
+                val played = ElevenLabsTtsClient.synthesizeAndPlay(
+                    context = context,
+                    apiKey = v4.elevenLabsApiKey,
+                    voiceId = v4.elevenLabsVoiceId,
+                    modelId = v4.elevenLabsModelId,
+                    text = clean,
+                    onStarted = {
+                        isSpeakingFlag = true
+                        mainHandler.post {
+                            if (!isDestroyed) {
+                                _state.value = VoiceEngineState.SPEAKING
+                                _rmsLevel.value = 0.58f
+                            }
+                        }
+                    },
+                    onFinished = {
+                        isSpeakingFlag = false
+                        mainHandler.post {
+                            if (!isDestroyed) {
+                                _rmsLevel.value = 0f
+                                _state.value = if (_sessionActive.value && _handsFreeEnabled.value && !isProcessingTurn) {
+                                    VoiceEngineState.LISTENING
+                                } else {
+                                    VoiceEngineState.IDLE
+                                }
+                            }
+                        }
+                    },
+                )
+                if (!played && !isDestroyed) {
+                    speakWithDeviceTts(clean)
+                }
+            }
+            return
+        }
+
+        speakWithDeviceTts(clean)
+    }
+
+    private fun speakWithDeviceTts(clean: String) {
         mainHandler.post {
             if (isDestroyed) return@post
             if (!ttsReady) {
                 onErrorMessage("Voice output is still initializing.")
                 return@post
             }
-            val clean = rawText
-                .replace(Regex("```[\\s\\S]*?```"), " Code snippet shown on screen. ")
-                .replace(Regex("[*_#`]"), "")
-                .trim()
-                .take(1500)
-            if (clean.isEmpty()) return@post
             isSpeakingFlag = true
             _state.value = VoiceEngineState.SPEAKING
             tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "skydive_utterance")
@@ -525,6 +572,7 @@ class SkydiveVoiceController(
     fun destroy() {
         isDestroyed = true
         _sessionActive.value = false
+        ElevenLabsTtsClient.stopPlayback()
         captureJob?.cancel()
         captureJob = null
         releaseAudioRecord()

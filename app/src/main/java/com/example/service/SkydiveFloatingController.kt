@@ -62,6 +62,10 @@ class SkydiveFloatingController(
     private var cursorView: FrameLayout? = null
     private var cursorLabel: TextView? = null
     private var cursorParams: WindowManager.LayoutParams? = null
+    private var lastCursorX: Float = -1f
+    private var lastCursorY: Float = -1f
+
+    private var guideViews: MutableList<View> = mutableListOf()
 
     private var dismissView: FrameLayout? = null
     private var dismissBg: GradientDrawable? = null
@@ -620,9 +624,15 @@ class SkydiveFloatingController(
     }
 
     /**
-     * Shows a glowing Skydive cyan target ripple ring with an optional step number badge directly over the tapped spot.
+     * Smoothly glides the glowing Skydive pointer cursor from its previous spot to (xPx, yPx)
+     * at the user's configured CursorSpeed, then pulses with an optional step badge.
      */
-    fun flashTargetCursor(xPx: Float, yPx: Float, stepBadge: String = "") {
+    fun flashTargetCursor(
+        xPx: Float,
+        yPx: Float,
+        stepBadge: String = "",
+        travelDurationMs: Long = 340L,
+    ) {
         mainHandler.post {
             try {
                 val size = dp(56)
@@ -649,6 +659,12 @@ class SkydiveFloatingController(
                     )
                 }
                 cursorLabel?.text = stepBadge
+                val dm = context.resources.displayMetrics
+                val startX = if (lastCursorX >= 0f) lastCursorX else dm.widthPixels / 2f
+                val startY = if (lastCursorY >= 0f) lastCursorY else dm.heightPixels / 2f
+                val targetLeft = (xPx - size / 2f).toInt()
+                val targetTop = (yPx - size / 2f).toInt()
+
                 val params = (cursorParams ?: WindowManager.LayoutParams(
                     size,
                     size,
@@ -660,8 +676,8 @@ class SkydiveFloatingController(
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
                 }).apply {
-                    x = (xPx - size / 2f).toInt()
-                    y = (yPx - size / 2f).toInt()
+                    x = (startX - size / 2f).toInt()
+                    y = (startY - size / 2f).toInt()
                 }
 
                 if (cursorView == null) {
@@ -671,31 +687,216 @@ class SkydiveFloatingController(
                 } else {
                     ring.visibility = View.VISIBLE
                     ring.alpha = 1f
-                    ring.scaleX = 0.6f
-                    ring.scaleY = 0.6f
+                    ring.scaleX = 0.72f
+                    ring.scaleY = 0.72f
                     windowManager.updateViewLayout(ring, params)
                 }
 
-                val sx = ObjectAnimator.ofFloat(ring, "scaleX", 0.55f, 1.38f)
-                val sy = ObjectAnimator.ofFloat(ring, "scaleY", 0.55f, 1.38f)
-                val alpha = ObjectAnimator.ofFloat(ring, "alpha", 1f, 0f)
-                AnimatorSet().apply {
-                    playTogether(sx, sy, alpha)
-                    duration = 620L
+                val glideMs = travelDurationMs.coerceIn(80L, 900L)
+                val animator = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = glideMs
                     interpolator = DecelerateInterpolator()
-                    start()
+                    addUpdateListener { va ->
+                        val t = va.animatedValue as Float
+                        params.x = ((startX + (xPx - startX) * t) - size / 2f).toInt()
+                        params.y = ((startY + (yPx - startY) * t) - size / 2f).toInt()
+                        try {
+                            if (cursorView != null) windowManager.updateViewLayout(ring, params)
+                        } catch (_: Exception) {
+                        }
+                    }
                 }
+                animator.start()
+
+                lastCursorX = xPx
+                lastCursorY = yPx
+
                 mainHandler.postDelayed({
-                    ring.visibility = View.GONE
-                }, 660L)
+                    val sx = ObjectAnimator.ofFloat(ring, "scaleX", 0.65f, 1.38f)
+                    val sy = ObjectAnimator.ofFloat(ring, "scaleY", 0.65f, 1.38f)
+                    val alpha = ObjectAnimator.ofFloat(ring, "alpha", 1f, 0f)
+                    AnimatorSet().apply {
+                        playTogether(sx, sy, alpha)
+                        duration = 460L
+                        interpolator = DecelerateInterpolator()
+                        start()
+                    }
+                }, (glideMs - 60L).coerceAtLeast(40L))
+
+                mainHandler.postDelayed({
+                    if (cursorView === ring) {
+                        params.x = targetLeft
+                        params.y = targetTop
+                        ring.visibility = View.GONE
+                    }
+                }, glideMs + 500L)
             } catch (e: Exception) {
                 Log.w(TAG, "Cursor ripple failed", e)
             }
         }
     }
 
+    /**
+     * Skydive Live Guide Mode:
+     * Renders glowing numbered circles and hint labels directly over ANY open Android app,
+     * plus a compact bottom action bar to hand off to autonomous execution ("Do It For Me").
+     */
+    fun showGuideCallouts(
+        annotations: List<com.example.data.ai.LiveGuideAnnotation>,
+        summary: String,
+        onDoItForMe: () -> Unit,
+        onDismiss: () -> Unit,
+    ) {
+        mainHandler.post {
+            hideGuideCalloutsInternal()
+            try {
+                val dm = context.resources.displayMetrics
+                annotations.forEach { ann ->
+                    val circleSize = dp(58)
+                    val cx = (ann.xPercent.coerceIn(0.06f, 0.94f) * dm.widthPixels).toInt()
+                    val cy = (ann.yPercent.coerceIn(0.08f, 0.88f) * dm.heightPixels).toInt()
+
+                    val container = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        gravity = Gravity.CENTER_HORIZONTAL
+                    }
+                    val circle = FrameLayout(context).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(Color.parseColor("#3318F2B2"))
+                            setStroke(dp(3), colorCyan)
+                        }
+                    }
+                    val num = TextView(context).apply {
+                        text = "${ann.stepNumber}"
+                        textSize = 15f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(Color.WHITE)
+                        gravity = Gravity.CENTER
+                        setShadowLayer(4f, 0f, 1f, Color.BLACK)
+                    }
+                    circle.addView(num, FrameLayout.LayoutParams(circleSize, circleSize))
+
+                    val badge = TextView(context).apply {
+                        text = ann.label
+                        textSize = 11f
+                        typeface = Typeface.DEFAULT_BOLD
+                        setTextColor(Color.BLACK)
+                        setPadding(dp(8), dp(3), dp(8), dp(3))
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.RECTANGLE
+                            cornerRadius = dp(99).toFloat()
+                            setColor(colorCyan)
+                        }
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+
+                    container.addView(circle, LinearLayout.LayoutParams(circleSize, circleSize))
+                    container.addView(badge, LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = dp(4) })
+
+                    val params = WindowManager.LayoutParams(
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                        PixelFormat.TRANSLUCENT,
+                    ).apply {
+                        gravity = Gravity.TOP or Gravity.START
+                        x = (cx - dp(44)).coerceIn(dp(6), (dm.widthPixels - dp(120)).coerceAtLeast(dp(6)))
+                        y = (cy - circleSize / 2).coerceIn(dp(24), (dm.heightPixels - dp(120)).coerceAtLeast(dp(24)))
+                    }
+                    windowManager.addView(container, params)
+                    guideViews.add(container)
+                }
+
+                // Bottom interactive bar: Summary + "Do It For Me" + "Dismiss"
+                val bar = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                    elevation = dp(12).toFloat()
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(20).toFloat()
+                        setColor(colorObsidian)
+                        setStroke(dp(2), colorCyan)
+                    }
+                }
+                val title = TextView(context).apply {
+                    text = "Guide Mode • ${annotations.size} hints"
+                    textSize = 12.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(colorCyan)
+                }
+                val sub = TextView(context).apply {
+                    text = summary
+                    textSize = 12f
+                    setTextColor(colorText)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(0, dp(3), 0, dp(8))
+                }
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+                val dismissBtn = buildMiniButton("Close", Color.parseColor("#1F2940"), colorText) {
+                    hideGuideCallouts()
+                    onDismiss()
+                }
+                val actBtn = buildMiniButton("Do It For Me", colorEmerald, Color.BLACK) {
+                    hideGuideCallouts()
+                    onDoItForMe()
+                }
+                row.addView(dismissBtn)
+                row.addView(space(dp(8)))
+                row.addView(actBtn)
+
+                bar.addView(title)
+                bar.addView(sub)
+                bar.addView(row)
+
+                val barParams = WindowManager.LayoutParams(
+                    (dm.widthPixels - dp(28)).coerceAtMost(dp(380)),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    y = dp(48)
+                }
+                windowManager.addView(bar, barParams)
+                guideViews.add(bar)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to render guide callouts", e)
+            }
+        }
+    }
+
+    fun hideGuideCallouts() {
+        mainHandler.post { hideGuideCalloutsInternal() }
+    }
+
+    private fun hideGuideCalloutsInternal() {
+        guideViews.forEach { v ->
+            try {
+                windowManager.removeView(v)
+            } catch (_: Exception) {
+            }
+        }
+        guideViews.clear()
+    }
+
     fun destroy() {
         mainHandler.post {
+            hideGuideCalloutsInternal()
             listOfNotNull(orbView, pillView, cursorView, dismissView).forEach { v ->
                 try {
                     windowManager.removeView(v)

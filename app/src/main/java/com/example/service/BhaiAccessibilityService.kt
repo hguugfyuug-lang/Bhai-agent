@@ -3,6 +3,8 @@ package com.example.service
 import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,10 +13,13 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.text.TextUtils
 import android.util.Log
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -27,6 +32,7 @@ import com.example.data.ai.PilotStep
 import com.example.data.ai.SkydiveAutonomousAgent
 import com.example.data.ai.configureAppCheck
 import com.example.data.local.MissionHistoryStore
+import com.example.data.local.V4SettingsStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -72,8 +78,12 @@ data class MissionChecklistItem(
 
 data class AutonomousUiState(
     val isRunning: Boolean = false,
+    val isPaused: Boolean = false,
+    val isGuideActive: Boolean = false,
     val isVoiceListening: Boolean = false,
     val goal: String = "",
+    val lastCompletedGoal: String = "",
+    val steeringNote: String = "",
     val stepNumber: Int = 0,
     val maxSteps: Int = MAX_AUTONOMOUS_STEPS,
     val statusLabel: String = "",
@@ -91,9 +101,14 @@ data class ScreenNodeSnapshot(
     val id: Int,
     val className: String,
     val label: String,
+    val viewId: String = "",
     val isClickable: Boolean,
     val isEditable: Boolean,
     val isScrollable: Boolean,
+    val isFocused: Boolean = false,
+    val isSelected: Boolean = false,
+    val isChecked: Boolean = false,
+    val isPassword: Boolean = false,
     val bounds: Rect,
 )
 
@@ -106,10 +121,16 @@ class BhaiAccessibilityService : AccessibilityService() {
     private var orbVoiceController: SkydiveVoiceController? = null
 
     private var autonomousJob: Job? = null
+    private var guideJob: Job? = null
     private var voiceTranscriptionJob: Job? = null
     private var hidePillJob: Job? = null
     private var pendingApprovalDeferred: CompletableDeferred<OrbApprovalDecision>? = null
+    private var pauseDeferred: CompletableDeferred<Unit>? = null
     private var lastQuestionGoalContext: String? = null
+    @Volatile
+    private var pendingSteeringNote: String = ""
+    @Volatile
+    private var lastAgentActionAtMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -119,6 +140,7 @@ class BhaiAccessibilityService : AccessibilityService() {
         // Ensure FirebaseApp & App Check are ready even if Android started the service without MainActivity
         configureAppCheck(applicationContext, null)
 
+        V4SettingsStore.hydrate(applicationContext)
         serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
         autonomousAgent = SkydiveAutonomousAgent(this)
         actionExecutor = AgentActionExecutor(this)
@@ -157,6 +179,18 @@ class BhaiAccessibilityService : AccessibilityService() {
         if (!pkg.isNullOrBlank()) {
             _currentPackage.value = pkg
         }
+        // Skydive Instant Human Takeover: if user manually taps another app while the agent runs, pause cleanly.
+        val state = _autonomousState.value
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED &&
+            state.isRunning &&
+            !state.isPaused &&
+            !state.awaitingApproval &&
+            pkg != packageName &&
+            V4SettingsStore.snapshot(applicationContext).instantTakeoverEnabled &&
+            System.currentTimeMillis() - lastAgentActionAtMs > 1650L
+        ) {
+            pauseAutonomousGoal("Manual control detected — tap Resume when ready.")
+        }
     }
 
     override fun onInterrupt() {
@@ -175,6 +209,8 @@ class BhaiAccessibilityService : AccessibilityService() {
 
     private fun teardown() {
         stopAutonomousGoal(null)
+        guideJob?.cancel()
+        guideJob = null
         voiceTranscriptionJob?.cancel()
         voiceTranscriptionJob = null
         hidePillJob?.cancel()
@@ -190,7 +226,8 @@ class BhaiAccessibilityService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
-        _isConnected.value = false
+        // Only mark disconnected if the user actually turned it OFF in Android Settings
+        _isConnected.value = isEnabledInSettings(applicationContext)
     }
 
     fun applyFloatingOrbVisibility(enabled: Boolean) {
@@ -224,10 +261,35 @@ class BhaiAccessibilityService : AccessibilityService() {
     private fun handleFloatingOrbTapped() {
         hidePillJob?.cancel()
 
-        // 1. If autonomous task is running or waiting on approval -> stop immediately
+        // 1. If Guide Mode overlay is active -> dismiss cleanly
         val currentState = _autonomousState.value
-        if (currentState.isRunning || currentState.awaitingApproval) {
+        if (currentState.isGuideActive) {
+            dismissLiveGuide()
+            floatingController?.updateOrbVisual("IDLE")
+            return
+        }
+
+        // 2. If waiting on approval -> stop immediately
+        if (currentState.awaitingApproval) {
             stopAutonomousGoal("Stopped by user.")
+            return
+        }
+
+        // 3. If running -> pause & let user steer by voice mid-task (Skydive Co-Pilot!)
+        if (currentState.isRunning && !currentState.isPaused) {
+            val hasMic = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                pauseAutonomousGoal("Speak a new direction or tap Resume.")
+                startOrbVoiceCapture(
+                    pillTitle = "Steering Voice Live",
+                    pillSubtitle = "Say how to redirect this task…",
+                )
+            } else {
+                pauseAutonomousGoal()
+            }
             return
         }
 
@@ -321,6 +383,12 @@ class BhaiAccessibilityService : AccessibilityService() {
                     return@launch
                 }
 
+                // If a task is already running/paused, apply Skydive live voice steering instead of restarting!
+                if (_autonomousState.value.isRunning) {
+                    steerAutonomousGoal(transcript)
+                    return@launch
+                }
+
                 val priorContext = lastQuestionGoalContext
                 lastQuestionGoalContext = null
                 val fullGoal = if (!priorContext.isNullOrBlank()) {
@@ -328,7 +396,12 @@ class BhaiAccessibilityService : AccessibilityService() {
                 } else {
                     transcript
                 }
-                startAutonomousGoal(fullGoal)
+                val v4 = V4SettingsStore.snapshot(this@BhaiAccessibilityService)
+                if (v4.guideModeDefault) {
+                    startLiveGuide(fullGoal)
+                } else {
+                    startAutonomousGoal(fullGoal)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -349,6 +422,10 @@ class BhaiAccessibilityService : AccessibilityService() {
     }
 
     fun submitApproval(decision: OrbApprovalDecision) {
+        if (_autonomousState.value.isPaused && decision == OrbApprovalDecision.APPROVE) {
+            resumeAutonomousGoal()
+            return
+        }
         pendingApprovalDeferred?.complete(decision)
         pendingApprovalDeferred = null
         _autonomousState.value = _autonomousState.value.copy(
@@ -358,26 +435,206 @@ class BhaiAccessibilityService : AccessibilityService() {
         )
     }
 
+    fun pauseAutonomousGoal(reason: String = "Paused — tap Resume to continue.") {
+        val prev = _autonomousState.value
+        if (!prev.isRunning || prev.isPaused) return
+        pauseDeferred = CompletableDeferred()
+        _autonomousState.value = prev.copy(
+            isPaused = true,
+            awaitingApproval = true,
+            awaitingUserInput = true,
+            pendingActionLabel = reason,
+            statusLabel = "Paused • Manual control",
+        )
+        floatingController?.updateOrbVisual("SAFETY")
+        floatingController?.showStatusPill(
+            title = "Paused • Takeover",
+            subtitle = reason,
+            accentHex = "#FFB443",
+            showStop = true,
+            showApproval = true,
+            approveLabel = "Resume",
+            showSkip = false,
+        )
+    }
+
+    fun resumeAutonomousGoal() {
+        val prev = _autonomousState.value
+        if (!prev.isRunning || !prev.isPaused) return
+        lastAgentActionAtMs = System.currentTimeMillis()
+        _autonomousState.value = prev.copy(
+            isPaused = false,
+            awaitingApproval = false,
+            awaitingUserInput = false,
+            pendingActionLabel = "",
+            statusLabel = "Resuming…",
+        )
+        pauseDeferred?.complete(Unit)
+        pauseDeferred = null
+        floatingController?.updateOrbVisual("RUNNING")
+        if (V4SettingsStore.snapshot(this).stealthMode) {
+            floatingController?.hideStatusPill()
+        }
+    }
+
+    fun togglePauseResume() {
+        if (_autonomousState.value.isPaused) resumeAutonomousGoal() else pauseAutonomousGoal()
+    }
+
+    /**
+     * Skydive Live Steering / Co-pilot mode:
+     * Redirects a running autonomous mission immediately without stopping or losing memory!
+     */
+    fun steerAutonomousGoal(instruction: String) {
+        val clean = instruction.trim()
+        if (clean.isEmpty()) return
+        if (!_autonomousState.value.isRunning) {
+            startAutonomousGoal(clean)
+            return
+        }
+        pendingSteeringNote = clean
+        _autonomousState.value = _autonomousState.value.copy(
+            steeringNote = clean,
+            statusLabel = "Redirecting: $clean",
+        )
+        if (_autonomousState.value.isPaused) {
+            resumeAutonomousGoal()
+        }
+        if (!V4SettingsStore.snapshot(this).stealthMode) {
+            floatingController?.showStatusPill(
+                title = "Steering Applied ⚡",
+                subtitle = clean,
+                accentHex = "#18F2B2",
+                showStop = true,
+                showApproval = false,
+            )
+        }
+    }
+
+    fun dismissLiveGuide() {
+        guideJob?.cancel()
+        guideJob = null
+        floatingController?.hideGuideCallouts()
+        _autonomousState.value = _autonomousState.value.copy(
+            isGuideActive = false,
+            statusLabel = "",
+        )
+    }
+
+    /**
+     * Skydive Live Guide Mode over ANY open Android app:
+     * Draws glowing numbered circles & hint badges directly on screen with a 1-tap "Do It For Me" button.
+     */
+    fun startLiveGuide(goal: String) {
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isEmpty()) return
+        val scope = serviceScope ?: return
+        val agent = autonomousAgent ?: return
+        guideJob?.cancel()
+        floatingController?.hideGuideCallouts()
+        _autonomousState.value = _autonomousState.value.copy(
+            isGuideActive = true,
+            statusLabel = "Scanning screen for guide hints…",
+        )
+        floatingController?.updateOrbVisual("RUNNING")
+        guideJob = scope.launch {
+            try {
+                val snaps = readRichScreenSnapshot(maxNodes = 90)
+                val map = formatSnapshotsForPrompt(snaps)
+                val pkg = _currentPackage.value.ifBlank { "unknown" }
+                val jpeg = captureScreenJpegBytes()
+                val res = agent.generateLiveScreenGuide(
+                    goal = cleanGoal,
+                    activePackage = pkg,
+                    screenElementsText = map,
+                    screenJpegBytes = jpeg,
+                )
+                if (res.annotations.isEmpty()) {
+                    _autonomousState.value = _autonomousState.value.copy(
+                        isGuideActive = false,
+                        statusLabel = res.summary,
+                    )
+                    floatingController?.updateOrbVisual("IDLE")
+                    floatingController?.showStatusPill(
+                        title = "Guide Mode",
+                        subtitle = res.summary,
+                        accentHex = "#18F2B2",
+                        showStop = false,
+                        showApproval = false,
+                    )
+                    schedulePillHide(3500L)
+                    return@launch
+                }
+                _autonomousState.value = _autonomousState.value.copy(
+                    isGuideActive = true,
+                    statusLabel = res.summary,
+                    spokenNote = res.summary,
+                )
+                floatingController?.showGuideCallouts(
+                    annotations = res.annotations,
+                    summary = res.summary,
+                    onDoItForMe = {
+                        _autonomousState.value = _autonomousState.value.copy(isGuideActive = false)
+                        startAutonomousGoal(cleanGoal)
+                    },
+                    onDismiss = {
+                        _autonomousState.value = _autonomousState.value.copy(isGuideActive = false)
+                        floatingController?.updateOrbVisual("IDLE")
+                    },
+                )
+                ensureOrbVoiceController().speak(res.summary)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Could not scan screen."
+                _autonomousState.value = _autonomousState.value.copy(
+                    isGuideActive = false,
+                    statusLabel = msg,
+                )
+                floatingController?.updateOrbVisual("IDLE")
+                floatingController?.showStatusPill(
+                    title = "Guide Mode",
+                    subtitle = msg,
+                    accentHex = "#FF5C7C",
+                    showStop = false,
+                    showApproval = false,
+                )
+                schedulePillHide(3000L)
+            } finally {
+                guideJob = null
+            }
+        }
+    }
+
     fun stopAutonomousGoal(reason: String? = "Stopped by user.") {
         pendingApprovalDeferred?.complete(OrbApprovalDecision.STOP)
         pendingApprovalDeferred = null
+        pauseDeferred?.complete(Unit)
+        pauseDeferred = null
+        pendingSteeringNote = ""
         voiceTranscriptionJob?.cancel()
         voiceTranscriptionJob = null
         autonomousJob?.cancel()
         autonomousJob = null
+        guideJob?.cancel()
+        guideJob = null
+        floatingController?.hideGuideCallouts()
         lastQuestionGoalContext = null
         stopOrbVoiceOnly()
 
         val prev = _autonomousState.value
+        val v4 = V4SettingsStore.snapshot(this)
         val updatedLogs = if (!reason.isNullOrBlank() && prev.isRunning) {
-            MissionHistoryStore.record(
-                context = this,
-                goal = prev.goal,
-                status = "STOPPED",
-                stepsTaken = prev.stepNumber,
-                maxSteps = prev.maxSteps,
-                summary = reason,
-            )
+            if (!v4.zeroRetentionMode) {
+                MissionHistoryStore.record(
+                    context = this,
+                    goal = prev.goal,
+                    status = "STOPPED",
+                    stepsTaken = prev.stepNumber,
+                    maxSteps = prev.maxSteps,
+                    summary = reason,
+                )
+            }
             prev.logs + AutonomousLogEntry(
                 stepNumber = prev.stepNumber,
                 label = "Stopped",
@@ -390,6 +647,9 @@ class BhaiAccessibilityService : AccessibilityService() {
 
         _autonomousState.value = prev.copy(
             isRunning = false,
+            isPaused = false,
+            isGuideActive = false,
+            steeringNote = "",
             isVoiceListening = false,
             awaitingApproval = false,
             awaitingUserInput = false,
@@ -466,6 +726,9 @@ class BhaiAccessibilityService : AccessibilityService() {
 
         _autonomousState.value = _autonomousState.value.copy(
             isRunning = true,
+            isPaused = false,
+            isGuideActive = false,
+            steeringNote = "",
             isVoiceListening = false,
             goal = cleanGoal,
             stepNumber = 0,
@@ -479,48 +742,66 @@ class BhaiAccessibilityService : AccessibilityService() {
             missionChecklist = emptyList(),
             activePlanStep = 0,
         )
+        pendingSteeringNote = ""
+        floatingController?.hideGuideCallouts()
+
+        val v4 = V4SettingsStore.snapshot(this)
+        val stealth = v4.stealthMode
+        val installedApps = actionExecutor?.getInstalledAppNames(40).orEmpty()
 
         floatingController?.updateOrbVisual("RUNNING")
-        floatingController?.showStatusPill(
-            title = "v2 Planning steps…",
-            subtitle = cleanGoal,
-            accentHex = "#18F2B2",
-            showStop = true,
-            showApproval = false,
-        )
+        if (!stealth) {
+            floatingController?.showStatusPill(
+                title = "v4.0 Planning…",
+                subtitle = cleanGoal,
+                accentHex = "#18F2B2",
+                showStop = true,
+                showApproval = false,
+            )
+        } else {
+            floatingController?.hideStatusPill()
+        }
 
         autonomousJob = scope.launch {
             try {
-                // Step 0: Build Skydive-style numbered mission roadmap up front
-                planTitles = agent.planGoalSteps(cleanGoal)
-                    .ifEmpty { listOf(cleanGoal.take(54)) }
+                // Step 0: Build roadmap silently in stealth mode (or show expanded in normal mode)
+                planTitles = if (stealth) {
+                    listOf(cleanGoal.take(54))
+                } else {
+                    agent.planGoalSteps(cleanGoal).ifEmpty { listOf(cleanGoal.take(54)) }
+                }
                 checklist = buildChecklistForStep(1, "RUNNING")
                 _autonomousState.value = _autonomousState.value.copy(
                     missionChecklist = checklist,
                     activePlanStep = 1,
-                    statusLabel = "Step 1/${planTitles.size} • ${planTitles.first()}",
+                    statusLabel = if (stealth) "Running silently…" else "Step 1/${planTitles.size} • ${planTitles.first()}",
                 )
-                floatingController?.showStatusPill(
-                    title = "Plan Ready • ${planTitles.size} Steps",
-                    subtitle = "1. ${planTitles.first()}",
-                    accentHex = "#22D3EE",
-                    showStop = true,
-                    showApproval = false,
-                    progressFraction = progressFor(1),
-                    checklist = checklist,
-                    autoExpandChecklist = true,
-                )
-                delay(700L)
+                if (!stealth) {
+                    floatingController?.showStatusPill(
+                        title = "Plan Ready • ${planTitles.size} Steps",
+                        subtitle = "1. ${planTitles.first()}",
+                        accentHex = "#18F2B2",
+                        showStop = true,
+                        showApproval = false,
+                        progressFraction = progressFor(1),
+                        checklist = checklist,
+                        autoExpandChecklist = true,
+                    )
+                    delay(450L)
+                }
 
                 var activePlanIdx = 1
 
                 for (step in 1..stepBudget) {
                     if (!isActive) break
+                    // Respect manual Pause / Instant Takeover cleanly
+                    pauseDeferred?.await()
+                    if (!isActive) break
 
-                    val snapshots = readRichScreenSnapshot(maxNodes = 85)
+                    val snapshots = readRichScreenSnapshot(maxNodes = 100)
                     val screenText = formatSnapshotsForPrompt(snapshots)
                     val activePkg = _currentPackage.value.ifBlank { "unknown" }
-                    val currentSignature = "$activePkg|${snapshots.size}|${snapshots.take(15).joinToString(",") { it.label }}"
+                    val currentSignature = "$activePkg|${snapshots.size}|${snapshots.take(18).joinToString(",") { it.label }}"
 
                     if (step > 1 && prevScreenSignature.isNotBlank() && currentSignature == prevScreenSignature) {
                         consecutiveStuckSteps++
@@ -545,29 +826,42 @@ class BhaiAccessibilityService : AccessibilityService() {
                         stepNumber = step,
                         activePlanStep = activePlanIdx,
                         missionChecklist = checklist,
-                        statusLabel = if (isRecovering) "Step $activePlanIdx/${planTitles.size} • Finding another way…"
-                        else "Step $activePlanIdx/${planTitles.size} • Looking at screen…",
+                        statusLabel = when {
+                            stealth && isRecovering -> "Auto-recovering…"
+                            stealth -> "Working…"
+                            isRecovering -> "Step $activePlanIdx/${planTitles.size} • Finding another way…"
+                            else -> "Step $activePlanIdx/${planTitles.size} • Looking at screen…"
+                        },
                     )
                     floatingController?.updateOrbVisual(if (isRecovering) "SAFETY" else "RUNNING")
                     val screenJpeg = captureScreenJpegBytes()
-                    val thinkSubtitle = if (isRecovering) {
-                        lastProblemDetail.ifBlank { cleanGoal }
-                    } else if (screenJpeg != null) {
-                        "Analyzing screenshot & thinking next step…"
-                    } else {
-                        "Reading live screen elements…"
+                    if (!stealth) {
+                        val thinkSubtitle = if (isRecovering) {
+                            lastProblemDetail.ifBlank { cleanGoal }
+                        } else if (screenJpeg != null) {
+                            "Analyzing screenshot & elements…"
+                        } else {
+                            "Reading live screen elements…"
+                        }
+                        floatingController?.showStatusPill(
+                            title = if (isRecovering) "Step $activePlanIdx/${planTitles.size} • Self-healing…"
+                            else "Step $activePlanIdx/${planTitles.size} • Thinking…",
+                            subtitle = thinkSubtitle,
+                            accentHex = if (isRecovering) "#FFB443" else "#9D7BFF",
+                            showStop = true,
+                            showApproval = false,
+                            progressFraction = progressFor(activePlanIdx),
+                            checklist = checklist,
+                        )
                     }
-                    floatingController?.showStatusPill(
-                        title = if (isRecovering) "Step $activePlanIdx/${planTitles.size} • Self-healing…"
-                        else "Step $activePlanIdx/${planTitles.size} • Thinking…",
-                        subtitle = thinkSubtitle,
-                        accentHex = if (isRecovering) "#F59E0B" else "#60A5FA",
-                        showStop = true,
-                        showApproval = false,
-                        progressFraction = progressFor(activePlanIdx),
-                        checklist = checklist,
-                    )
 
+                    val liveV4 = V4SettingsStore.snapshot(this@BhaiAccessibilityService)
+                    val steerToApply = pendingSteeringNote
+                    if (steerToApply.isNotBlank()) {
+                        history.add("USER LIVE STEERING: $steerToApply")
+                        pendingSteeringNote = ""
+                        _autonomousState.value = _autonomousState.value.copy(steeringNote = "")
+                    }
                     val plannedNext = agent.decideNextStep(
                         goal = cleanGoal,
                         stepNumber = step,
@@ -579,6 +873,10 @@ class BhaiAccessibilityService : AccessibilityService() {
                         scratchpad = scratchpad,
                         recoveryHint = recoveryHint,
                         missionPlan = planTitles,
+                        installedApps = installedApps,
+                        directAutoSend = liveV4.directAutoSend,
+                        liveSteeringNote = steerToApply,
+                        customInstructions = liveV4.customInstructions,
                     )
                     if (plannedNext.memoryNote.isNotBlank()) {
                         scratchpad = plannedNext.memoryNote
@@ -634,14 +932,16 @@ class BhaiAccessibilityService : AccessibilityService() {
                     if (next.action == AutonomousActionType.DONE) {
                         val note = next.spokenNote.ifBlank { "Task completed." }
                         val doneChecklist = buildChecklistForStep(planTitles.size, "ALL_DONE")
-                        MissionHistoryStore.record(
-                            context = this@BhaiAccessibilityService,
-                            goal = cleanGoal,
-                            status = "DONE",
-                            stepsTaken = step,
-                            maxSteps = stepBudget,
-                            summary = note,
-                        )
+                        if (!liveV4.zeroRetentionMode) {
+                            MissionHistoryStore.record(
+                                context = this@BhaiAccessibilityService,
+                                goal = cleanGoal,
+                                status = "DONE",
+                                stepsTaken = step,
+                                maxSteps = stepBudget,
+                                summary = note,
+                            )
+                        }
                         logs.add(
                             AutonomousLogEntry(
                                 stepNumber = step,
@@ -652,6 +952,8 @@ class BhaiAccessibilityService : AccessibilityService() {
                         )
                         _autonomousState.value = _autonomousState.value.copy(
                             isRunning = false,
+                            isPaused = false,
+                            lastCompletedGoal = cleanGoal,
                             statusLabel = "Completed",
                             spokenNote = note,
                             missionChecklist = doneChecklist,
@@ -740,8 +1042,8 @@ class BhaiAccessibilityService : AccessibilityService() {
                         continue
                     }
 
-                    // --- SAFETY PAUSE ---
-                    if (next.requiresApproval) {
+                    // --- SAFETY PAUSE (skipped when Direct Auto-Send is ON!) ---
+                    if (next.requiresApproval && !liveV4.directAutoSend) {
                         val detail = buildString {
                             append(next.statusLabel.ifBlank { next.action.name })
                             if (next.target.isNotBlank()) append(" • ${next.target}")
@@ -828,17 +1130,26 @@ class BhaiAccessibilityService : AccessibilityService() {
                         logs = logs.toList(),
                     )
                     floatingController?.updateOrbVisual("RUNNING")
-                    floatingController?.showStatusPill(
-                        title = "Step $activePlanIdx/${planTitles.size} • $actionLabel",
-                        subtitle = thoughtOrDetail.ifBlank { cleanGoal },
-                        accentHex = "#22D3EE",
-                        showStop = true,
-                        showApproval = false,
-                        progressFraction = progressFor(activePlanIdx),
-                        checklist = checklist,
-                    )
+                    if (!stealth) {
+                        floatingController?.showStatusPill(
+                            title = "Step $activePlanIdx/${planTitles.size} • $actionLabel",
+                            subtitle = thoughtOrDetail.ifBlank { cleanGoal },
+                            accentHex = "#18F2B2",
+                            showStop = true,
+                            showApproval = false,
+                            progressFraction = progressFor(activePlanIdx),
+                            checklist = checklist,
+                        )
+                    }
 
-                    val (ok, resultMsg) = executeAutonomousAction(next, snapshots, "$activePlanIdx")
+                    lastAgentActionAtMs = System.currentTimeMillis()
+                    val (ok, resultMsg) = executeAutonomousAction(
+                        next = next,
+                        snapshots = snapshots,
+                        stepBadge = if (stealth) "" else "$activePlanIdx",
+                        cursorTravelMs = liveV4.cursorSpeed.travelMs,
+                    )
+                    lastAgentActionAtMs = System.currentTimeMillis()
                     if (!ok) {
                         consecutiveStuckSteps++
                         lastProblemDetail = "${next.action} failed: $resultMsg"
@@ -853,19 +1164,31 @@ class BhaiAccessibilityService : AccessibilityService() {
                     )
                     _autonomousState.value = _autonomousState.value.copy(logs = logs.toList())
 
-                    // Let Android animations, newly launched apps, or Play Store downloads settle before next screenshot
-                    val settleMs = when (next.action) {
-                        AutonomousActionType.OPEN_APP,
-                        AutonomousActionType.PLAY_STORE_SEARCH,
-                        AutonomousActionType.WEB_SEARCH,
-                        AutonomousActionType.OPEN_URL,
-                        AutonomousActionType.OPEN_MAPS,
-                        AutonomousActionType.OPEN_SETTINGS,
-                        -> 1700L
-                        AutonomousActionType.WAIT -> 2800L
-                        else -> 1050L
+                    // Dynamic Skydive CursorSpeed settle with smart package-change polling on app launches
+                    val isLaunchAction = next.action == AutonomousActionType.OPEN_APP ||
+                        next.action == AutonomousActionType.PLAY_STORE_SEARCH ||
+                        next.action == AutonomousActionType.WEB_SEARCH ||
+                        next.action == AutonomousActionType.OPEN_URL ||
+                        next.action == AutonomousActionType.OPEN_MAPS ||
+                        next.action == AutonomousActionType.OPEN_SETTINGS
+                    if (isLaunchAction && ok) {
+                        val maxWait = (1300L * liveV4.cursorSpeed.settleScale).toLong().coerceIn(540L, 2000L)
+                        val startPkg = activePkg
+                        var waited = 0L
+                        while (waited < maxWait && isActive) {
+                            delay(160L)
+                            waited += 160L
+                            val nowPkg = _currentPackage.value
+                            if (nowPkg.isNotBlank() && nowPkg != startPkg && nowPkg != packageName) {
+                                delay(220L) // brief frame settle after transition
+                                break
+                            }
+                        }
+                    } else {
+                        val baseSettleMs = if (next.action == AutonomousActionType.WAIT) 2000L else 420L
+                        val scaledSettleMs = (baseSettleMs * liveV4.cursorSpeed.settleScale).toLong().coerceAtLeast(180L)
+                        delay(scaledSettleMs)
                     }
-                    delay(settleMs)
                 }
 
                 // Reached step limit cleanly
@@ -943,16 +1266,18 @@ class BhaiAccessibilityService : AccessibilityService() {
         next: NextAutonomousAction,
         snapshots: List<ScreenNodeSnapshot>,
         stepBadge: String = "",
+        cursorTravelMs: Long = 340L,
     ): Pair<Boolean, String> {
         val executor = actionExecutor ?: return false to "Executor unavailable."
+        val cursorDelay = (cursorTravelMs * 0.78f).toLong().coerceIn(80L, 620L)
         return when (next.action) {
             AutonomousActionType.CLICK_NODE -> {
                 val snap = snapshots.firstOrNull { it.id == next.nodeId }
                 if (snap != null) {
                     val cx = snap.bounds.exactCenterX()
                     val cy = snap.bounds.exactCenterY()
-                    floatingController?.flashTargetCursor(cx, cy, stepBadge)
-                    delay(260L)
+                    floatingController?.flashTargetCursor(cx, cy, stepBadge, cursorTravelMs)
+                    delay(cursorDelay)
                     val ok = clickNodeByBoundsOrLabel(snap)
                     ok to if (ok) "Tapped \"${snap.label.ifBlank { snap.className }}\"" else "Could not tap node #${snap.id}"
                 } else if (next.target.isNotBlank()) {
@@ -966,22 +1291,51 @@ class BhaiAccessibilityService : AccessibilityService() {
                 val dm = resources.displayMetrics
                 val x = next.xPercent.coerceIn(0.03f, 0.97f) * dm.widthPixels
                 val y = next.yPercent.coerceIn(0.03f, 0.97f) * dm.heightPixels
-                floatingController?.flashTargetCursor(x, y, stepBadge)
-                delay(260L)
+                floatingController?.flashTargetCursor(x, y, stepBadge, cursorTravelMs)
+                delay(cursorDelay)
                 val ok = tapCoordinatesPercent(next.xPercent, next.yPercent)
                 ok to if (ok) "Tapped screen (${(next.xPercent * 100).toInt()}%, ${(next.yPercent * 100).toInt()}%)" else "Gesture tap failed"
+            }
+            AutonomousActionType.LONG_PRESS -> {
+                val snap = snapshots.firstOrNull { it.id == next.nodeId }
+                val dm = resources.displayMetrics
+                val px = snap?.bounds?.exactCenterX() ?: (next.xPercent.coerceIn(0.03f, 0.97f) * dm.widthPixels)
+                val py = snap?.bounds?.exactCenterY() ?: (next.yPercent.coerceIn(0.03f, 0.97f) * dm.heightPixels)
+                floatingController?.flashTargetCursor(px, py, stepBadge, cursorTravelMs)
+                delay(cursorDelay)
+                val ok = longPressPx(px, py)
+                ok to if (ok) "Long-pressed target" else "Long press failed"
+            }
+            AutonomousActionType.DRAG_DROP -> {
+                val dm = resources.displayMetrics
+                val sx = next.xPercent.coerceIn(0.03f, 0.97f) * dm.widthPixels
+                val sy = next.yPercent.coerceIn(0.03f, 0.97f) * dm.heightPixels
+                val ex = next.endXPercent.coerceIn(0.03f, 0.97f) * dm.widthPixels
+                val ey = next.endYPercent.coerceIn(0.03f, 0.97f) * dm.heightPixels
+                floatingController?.flashTargetCursor(sx, sy, stepBadge, cursorTravelMs)
+                delay(cursorDelay)
+                val ok = dragGesturePx(sx, sy, ex, ey)
+                ok to if (ok) "Dragged item across screen" else "Drag gesture failed"
             }
             AutonomousActionType.TYPE_TEXT -> {
                 val snap = snapshots.firstOrNull { it.id == next.nodeId }
                 if (snap != null) {
-                    floatingController?.flashTargetCursor(snap.bounds.exactCenterX(), snap.bounds.exactCenterY(), stepBadge)
-                    delay(220L)
+                    floatingController?.flashTargetCursor(snap.bounds.exactCenterX(), snap.bounds.exactCenterY(), stepBadge, cursorTravelMs)
+                    delay(cursorDelay)
                     val ok = typeIntoNodeByBounds(snap, next.value, next.pressEnter)
                     ok to if (ok) "Typed \"${next.value}\"" else "Could not type into node #${snap.id}"
                 } else {
                     val ok = typeIntoField(next.target, next.value, next.pressEnter)
                     ok to if (ok) "Typed \"${next.value}\"" else "No editable input found"
                 }
+            }
+            AutonomousActionType.COPY_FOCUSED_TEXT -> {
+                val ok = copyFocusedTextToClipboard()
+                ok to if (ok) "Copied text to clipboard" else "No focused text to copy"
+            }
+            AutonomousActionType.PASTE_CLIPBOARD -> {
+                val ok = pasteClipboardIntoFocused()
+                ok to if (ok) "Pasted clipboard text" else "No text input focused"
             }
             AutonomousActionType.SCROLL_DOWN -> {
                 val ok = scrollScreen(forward = true)
@@ -991,6 +1345,14 @@ class BhaiAccessibilityService : AccessibilityService() {
                 val ok = scrollScreen(forward = false)
                 ok to if (ok) "Scrolled up" else "Scroll up failed"
             }
+            AutonomousActionType.SWIPE_LEFT -> {
+                val ok = performHorizontalSwipe(left = true)
+                ok to if (ok) "Swiped left" else "Swipe left failed"
+            }
+            AutonomousActionType.SWIPE_RIGHT -> {
+                val ok = performHorizontalSwipe(left = false)
+                ok to if (ok) "Swiped right" else "Swipe right failed"
+            }
             AutonomousActionType.PRESS_BACK -> {
                 val ok = performBack()
                 ok to if (ok) "Pressed Back" else "Back failed"
@@ -998,6 +1360,14 @@ class BhaiAccessibilityService : AccessibilityService() {
             AutonomousActionType.PRESS_HOME -> {
                 val ok = performHome()
                 ok to if (ok) "Went Home" else "Home failed"
+            }
+            AutonomousActionType.OPEN_RECENTS -> {
+                val ok = performRecents()
+                ok to if (ok) "Opened Recent Apps" else "Recents failed"
+            }
+            AutonomousActionType.OPEN_NOTIFICATIONS -> {
+                val ok = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+                ok to if (ok) "Opened Notification shade" else "Notifications failed"
             }
             AutonomousActionType.PRESS_ENTER -> {
                 val ok = pressEnterOnFocused()
@@ -1063,7 +1433,7 @@ class BhaiAccessibilityService : AccessibilityService() {
                     hwBitmap.recycle()
                     if (softBitmap == null) return@withContext null
 
-                    val maxW = 720
+                    val maxW = 640
                     val scaled = if (softBitmap.width > maxW) {
                         val ratio = maxW.toFloat() / softBitmap.width.toFloat()
                         val targetH = (softBitmap.height * ratio).toInt().coerceAtLeast(1)
@@ -1075,7 +1445,7 @@ class BhaiAccessibilityService : AccessibilityService() {
                     }
 
                     val out = ByteArrayOutputStream()
-                    scaled.compress(Bitmap.CompressFormat.JPEG, 62, out)
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 55, out)
                     scaled.recycle()
                     out.toByteArray()
                 } catch (e: Exception) {
@@ -1146,10 +1516,15 @@ class BhaiAccessibilityService : AccessibilityService() {
                 if (s.isClickable) add("click")
                 if (s.isEditable) add("edit")
                 if (s.isScrollable) add("scroll")
+                if (s.isFocused) add("focused")
+                if (s.isSelected) add("selected")
+                if (s.isChecked) add("checked")
+                if (s.isPassword) add("PWD")
             }.joinToString(",").ifEmpty { "info" }
+            val idTag = if (s.viewId.isNotBlank()) " #${s.viewId}" else ""
             val cx = ((s.bounds.exactCenterX() / w) * 100).toInt()
             val cy = ((s.bounds.exactCenterY() / h) * 100).toInt()
-            "${s.id} | ${s.className} | $flags | \"${s.label}\" | (${cx}%,${cy}%)"
+            "${s.id} | ${s.className}$idTag | $flags | \"${s.label}\" | (${cx}%,${cy}%)"
         }
     }
 
@@ -1182,13 +1557,10 @@ class BhaiAccessibilityService : AccessibilityService() {
             } else {
                 ""
             }
-            val viewIdHint = if (node.isClickable || node.isEditable) {
-                node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
-                    .takeIf { it.isNotEmpty() && !it.startsWith("layout") && !it.startsWith("container") }
-                    .orEmpty()
-            } else {
-                ""
-            }
+            val rawViewId = node.viewIdResourceName?.substringAfterLast('/')?.trim().orEmpty()
+                .takeIf { it.isNotEmpty() && !it.startsWith("layout") && !it.startsWith("container") && !it.startsWith("content") }
+                .orEmpty()
+            val viewIdHint = if (node.isClickable || node.isEditable) rawViewId else ""
             val label = text.ifEmpty { desc.ifEmpty { hint.ifEmpty { viewIdHint } } }.take(72)
 
             // Skip empty structural containers so Facebook/Messenger/WhatsApp chat items fit inside maxNodes
@@ -1206,9 +1578,14 @@ class BhaiAccessibilityService : AccessibilityService() {
                             id = counter[0]++,
                             className = shortClass,
                             label = label,
+                            viewId = if (node.isClickable || node.isEditable) rawViewId.take(28) else "",
                             isClickable = node.isClickable,
                             isEditable = node.isEditable,
                             isScrollable = node.isScrollable,
+                            isFocused = node.isFocused || node.isAccessibilityFocused,
+                            isSelected = node.isSelected,
+                            isChecked = node.isChecked,
+                            isPassword = node.isPassword,
                             bounds = Rect(rect),
                         ),
                     )
@@ -1287,12 +1664,26 @@ class BhaiAccessibilityService : AccessibilityService() {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
         }
-        val ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var ok = focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!ok) {
+            // Clipboard paste fallback for stubborn apps (Facebook/Messenger/WebView inputs)
+            ok = pasteViaClipboard(focused, textToType)
+        }
         if (pressEnter && ok && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            delay(100L)
+            delay(80L)
             focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
         return ok
+    }
+
+    private fun pasteViaClipboard(node: AccessibilityNodeInfo, text: String): Boolean {
+        return try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+            cm.setPrimaryClip(ClipData.newPlainText("bhai_v4_input", text))
+            node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun clickByText(targetText: String): Boolean {
@@ -1337,7 +1728,10 @@ class BhaiAccessibilityService : AccessibilityService() {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, textToType)
         }
-        val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        var ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        if (!ok) {
+            ok = pasteViaClipboard(target, textToType)
+        }
         if (pressEnter && ok && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }
@@ -1375,6 +1769,48 @@ class BhaiAccessibilityService : AccessibilityService() {
     fun performBack(): Boolean = performGlobalAction(GLOBAL_ACTION_BACK)
     fun performHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
     fun performRecents(): Boolean = performGlobalAction(GLOBAL_ACTION_RECENTS)
+
+    private fun longPressPx(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 720L))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    private fun dragGesturePx(sx: Float, sy: Float, ex: Float, ey: Float): Boolean {
+        val path = Path().apply {
+            moveTo(sx, sy)
+            lineTo(ex, ey)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0, 480L))
+            .build()
+        return dispatchGesture(gesture, null, null)
+    }
+
+    private fun performHorizontalSwipe(left: Boolean): Boolean {
+        val dm = resources.displayMetrics
+        val midY = dm.heightPixels * 0.5f
+        val startX = dm.widthPixels * if (left) 0.82f else 0.18f
+        val endX = dm.widthPixels * if (left) 0.18f else 0.82f
+        return dragGesturePx(startX, midY, endX, midY)
+    }
+
+    private fun copyFocusedTextToClipboard(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root)
+        val txt = focused?.text?.toString()?.takeIf { it.isNotBlank() } ?: return false
+        val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+        cm.setPrimaryClip(ClipData.newPlainText("bhai_copy", txt))
+        return true
+    }
+
+    private fun pasteClipboardIntoFocused(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: findFirstEditable(root) ?: return false
+        return target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+    }
 
     private fun performFallbackSwipe(forward: Boolean): Boolean {
         val metrics = resources.displayMetrics
@@ -1488,6 +1924,53 @@ class BhaiAccessibilityService : AccessibilityService() {
 
         private val _autonomousState = MutableStateFlow(AutonomousUiState())
         val autonomousState: StateFlow<AutonomousUiState> = _autonomousState.asStateFlow()
+
+        fun isEnabledInSettings(context: Context): Boolean {
+            if (instance != null) return true
+            val app = context.applicationContext ?: context
+            // 1. Check AccessibilityManager active service list (most reliable when bound/binding)
+            try {
+                val am = app.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                val enabledList = am?.getEnabledAccessibilityServiceList(
+                    android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK,
+                ).orEmpty()
+                if (enabledList.any { it.resolveInfo?.serviceInfo?.packageName == app.packageName }) {
+                    return true
+                }
+            } catch (_: Exception) {
+            }
+            // 2. Check Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES directly (survives process restarts)
+            return try {
+                val setting = Settings.Secure.getString(
+                    app.contentResolver,
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                ).orEmpty()
+                if (setting.isBlank()) return false
+                val targetName = "${app.packageName}/${BhaiAccessibilityService::class.java.name}"
+                val shortName = "${app.packageName}/.service.BhaiAccessibilityService"
+                val splitter = TextUtils.SimpleStringSplitter(':').apply { setString(setting) }
+                var found = false
+                while (splitter.hasNext()) {
+                    val entry = splitter.next()
+                    if (entry.equals(targetName, ignoreCase = true) ||
+                        entry.equals(shortName, ignoreCase = true) ||
+                        entry.startsWith("${app.packageName}/", ignoreCase = true)
+                    ) {
+                        found = true
+                        break
+                    }
+                }
+                found
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun refreshConnectionState(context: Context): Boolean {
+            val enabled = isEnabledInSettings(context)
+            _isConnected.value = enabled
+            return enabled
+        }
 
         fun readFloatingOrbPref(context: Context): Boolean {
             return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

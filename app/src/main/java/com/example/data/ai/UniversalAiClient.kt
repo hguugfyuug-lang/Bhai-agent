@@ -63,13 +63,13 @@ class FriendlyAiException(
  */
 object UniversalAiClient {
 
-    // General AI request timeouts: connect 12s, read 28s, write 18s, call 36s
+    // Fast v4.0 AI request timeouts: connect 8s, read 18s, write 12s, call 24s
     private val aiClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
-            .writeTimeout(18, TimeUnit.SECONDS)
-            .callTimeout(36, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(24, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }

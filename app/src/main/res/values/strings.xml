@@ -13,6 +13,7 @@
     <!-- Accessibility Pilot Service -->
     <string name="accessibility_service_label">BHAI AGENT Pilot</string>
     <string name="accessibility_service_description">Lets BHAI AGENT read visible screen text and perform taps, typing, scrolling, and navigation only when you actively run a Pilot task.</string>
+    <string name="notification_listener_label">BHAI v4.0 Inbox Auto-Reply</string>
 
     <!-- Chat Screen -->
     <string name="chat_greeting">Assalamu Alaikum! How can I help?</string>

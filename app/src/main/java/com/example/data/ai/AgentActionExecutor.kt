@@ -17,6 +17,28 @@ data class StepExecutionResult(
 
 class AgentActionExecutor(private val context: Context) {
 
+    /**
+     * Lists user-launchable app labels via Play-compliant <queries> ACTION_MAIN/CATEGORY_LAUNCHER.
+     */
+    fun getInstalledAppNames(maxCount: Int = 45): List<String> {
+        return try {
+            val pm = context.packageManager
+            val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
+                .mapNotNull { info ->
+                    val label = info.loadLabel(pm)?.toString()?.trim().orEmpty()
+                    if (label.isNotEmpty() && info.activityInfo.packageName != context.packageName) label else null
+                }
+                .distinct()
+                .sorted()
+                .take(maxCount)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     fun execute(step: PilotStep): StepExecutionResult {
         return try {
             when (step.type) {
@@ -132,7 +154,12 @@ class AgentActionExecutor(private val context: Context) {
         }
         val apps = pm.queryIntentActivities(launcherIntent, PackageManager.MATCH_ALL)
         val matched = apps.firstOrNull {
+            it.loadLabel(pm).toString().equals(target, ignoreCase = true)
+        } ?: apps.firstOrNull {
             it.loadLabel(pm).toString().contains(target, ignoreCase = true)
+        } ?: apps.firstOrNull { info ->
+            val labelLower = info.loadLabel(pm).toString().lowercase()
+            target.split(" ").filter { it.length >= 3 }.any { tok -> tok in labelLower }
         }
         return if (matched != null) {
             val pkg = matched.activityInfo.packageName
