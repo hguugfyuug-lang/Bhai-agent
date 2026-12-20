@@ -379,7 +379,30 @@ fun UniversalAiSettingsCard(
                 }
             }
 
-            // Probe Result or Last Status Banner
+            // Active Fallback Chain Preview
+            val fallbackPreview = remember(selectedProvider, apiKeyInput, modelInput, customUrlInput, autoFast, effectiveModel) {
+                val draftConfig = config.copy(
+                    selectedProvider = selectedProvider,
+                    apiKey = apiKeyInput,
+                    modelName = modelInput,
+                    customBaseUrl = customUrlInput,
+                    autoFastModel = autoFast,
+                )
+                val chain = UniversalAiNormalizer.resolve(draftConfig).candidateModels
+                buildList {
+                    add(effectiveModel)
+                    chain.forEach { if (it != effectiveModel) add(it) }
+                }.take(3).joinToString(" → ")
+            }
+            Text(
+                text = "Fallback chain: $fallbackPreview",
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFontFamily),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            // Probe Result or Last Status Banner with Per-Model Speed Matrix
             val statusMessage = probeResult?.message ?: config.lastStatusNote
             val statusOk = probeResult?.success ?: config.lastStatusNote.startsWith("Connected")
             AnimatedVisibility(visible = statusMessage.isNotBlank()) {
@@ -394,22 +417,55 @@ fun UniversalAiSettingsCard(
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(
-                            imageVector = if (statusOk) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
-                            contentDescription = null,
-                            tint = if (statusOk) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text(
-                            text = statusMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (statusOk) Icons.Outlined.CheckCircle else Icons.Outlined.ErrorOutline,
+                                contentDescription = null,
+                                tint = if (statusOk) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = statusMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        val metrics = probeResult?.metrics.orEmpty()
+                        if (metrics.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                metrics.forEach { m ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = m.model,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = if (m.ok) "● ${m.note}" else "✕ ${m.note}",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = MonoFontFamily,
+                                                fontWeight = FontWeight.SemiBold,
+                                            ),
+                                            color = if (m.ok) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

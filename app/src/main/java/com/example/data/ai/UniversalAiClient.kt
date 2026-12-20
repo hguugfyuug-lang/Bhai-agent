@@ -20,6 +20,7 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "UniversalAiClient"
@@ -38,6 +39,13 @@ data class UniversalAiResult(
     val badge: String,
 )
 
+data class ModelProbeMetric(
+    val model: String,
+    val ok: Boolean,
+    val latencyMs: Long,
+    val note: String,
+)
+
 data class ConnectionProbeResult(
     val success: Boolean,
     val provider: AiProvider,
@@ -45,6 +53,7 @@ data class ConnectionProbeResult(
     val latencyMs: Long,
     val message: String,
     val triedModels: List<String> = emptyList(),
+    val metrics: List<ModelProbeMetric> = emptyList(),
 )
 
 /**
@@ -83,6 +92,19 @@ object UniversalAiClient {
             .callTimeout(9, TimeUnit.SECONDS)
             .retryOnConnectionFailure(false)
             .build()
+    }
+
+    // Circuit-breaker cooldown map: skips dead/rate-limited models for 90s for faster multi-step automation
+    private const val MODEL_COOLDOWN_MS = 90_000L
+    private val failedModelCooldownUntil = ConcurrentHashMap<String, Long>()
+
+    fun resetCooldowns() {
+        failedModelCooldownUntil.clear()
+    }
+
+    fun activeCooldownCount(): Int {
+        val now = System.currentTimeMillis()
+        return failedModelCooldownUntil.values.count { it > now }
     }
 
     /**
@@ -172,9 +194,23 @@ object UniversalAiClient {
             }.awaitAll()
         }
 
+        resetCooldowns()
         val winner = probeResults
             .filter { it.ok }
             .minByOrNull { it.latencyMs }
+
+        val metrics = probeResults
+            .sortedWith(compareBy<ProbeAttempt> { !it.ok }.thenBy { it.latencyMs })
+            .map { attempt ->
+                ModelProbeMetric(
+                    model = attempt.model,
+                    ok = attempt.ok,
+                    latencyMs = attempt.latencyMs,
+                    note = if (attempt.ok) "${attempt.latencyMs}ms"
+                    else if (attempt.httpCode > 0) "HTTP ${attempt.httpCode}"
+                    else attempt.error.take(28),
+                )
+            }
 
         val dataStore = AiConfigDataStore.getInstance(context)
         return@withContext if (winner != null) {
@@ -187,6 +223,7 @@ object UniversalAiClient {
                 latencyMs = winner.latencyMs,
                 message = msg,
                 triedModels = candidates,
+                metrics = metrics,
             )
         } else {
             val firstAuthError = probeResults.firstOrNull { it.httpCode == 401 || it.httpCode == 403 }
@@ -201,6 +238,7 @@ object UniversalAiClient {
                 latencyMs = 0L,
                 message = reason,
                 triedModels = candidates,
+                metrics = metrics,
             )
         }
     }
@@ -255,9 +293,18 @@ object UniversalAiClient {
             }
         }
 
+        // Skip models on 90s circuit-breaker cooldown unless every candidate is cooled down
+        val nowMs = System.currentTimeMillis()
+        val healthyCandidates = activeCandidates.filter { model ->
+            val key = "${resolved.provider.id}|$model"
+            (failedModelCooldownUntil[key] ?: 0L) <= nowMs
+        }
+        val orderedToTry = if (healthyCandidates.isNotEmpty()) healthyCandidates else activeCandidates
+
         var lastError: FriendlyAiException? = null
         val startAll = System.currentTimeMillis()
-        for (modelName in activeCandidates) {
+        for (modelName in orderedToTry) {
+            val cooldownKey = "${resolved.provider.id}|$modelName"
             try {
                 val text = executeSingleCall(
                     client = aiClient,
@@ -275,6 +322,7 @@ object UniversalAiClient {
                 )
                 val elapsed = (System.currentTimeMillis() - startAll).coerceAtLeast(1L)
                 if (text.isBlank()) {
+                    failedModelCooldownUntil[cooldownKey] = System.currentTimeMillis() + MODEL_COOLDOWN_MS
                     lastError = FriendlyAiException(
                         "মডেল খালি উত্তর দিয়েছে ($modelName)।",
                         isFailoverEligible = true,
@@ -282,6 +330,7 @@ object UniversalAiClient {
                     Log.w(TAG, "Empty response from ${resolved.provider}/$modelName — failing over")
                     continue
                 }
+                failedModelCooldownUntil.remove(cooldownKey)
                 if (config.autoFastModel && modelName != config.probedFastModel) {
                     runCatching {
                         AiConfigDataStore.getInstance(context).saveFastProbeResult(
@@ -306,15 +355,17 @@ object UniversalAiClient {
                 if (!e.isFailoverEligible) {
                     throw e
                 }
-                Log.w(TAG, "Model ${resolved.provider}/$modelName failed (${e.httpCode}); failing over")
+                failedModelCooldownUntil[cooldownKey] = System.currentTimeMillis() + MODEL_COOLDOWN_MS
+                Log.w(TAG, "Model ${resolved.provider}/$modelName failed (${e.httpCode}); cooling down 90s & failing over")
             } catch (e: Exception) {
+                failedModelCooldownUntil[cooldownKey] = System.currentTimeMillis() + MODEL_COOLDOWN_MS
                 val friendly = FriendlyAiException(
                     mapGenericError(e),
                     isFailoverEligible = true,
                     cause = e,
                 )
                 lastError = friendly
-                Log.w(TAG, "Model ${resolved.provider}/$modelName threw ${e.javaClass.simpleName}; failing over")
+                Log.w(TAG, "Model ${resolved.provider}/$modelName threw ${e.javaClass.simpleName}; cooling down 90s & failing over")
             }
         }
 

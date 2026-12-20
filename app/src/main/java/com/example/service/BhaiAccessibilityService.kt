@@ -9,12 +9,17 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.WindowManager
@@ -31,6 +36,7 @@ import com.example.data.ai.PilotActionType
 import com.example.data.ai.PilotStep
 import com.example.data.ai.SkydiveAutonomousAgent
 import com.example.data.ai.configureAppCheck
+import com.example.data.local.AppLayoutMemoryStore
 import com.example.data.local.MissionHistoryStore
 import com.example.data.local.V4SettingsStore
 import kotlinx.coroutines.CancellationException
@@ -131,6 +137,12 @@ class BhaiAccessibilityService : AccessibilityService() {
     private var pendingSteeringNote: String = ""
     @Volatile
     private var lastAgentActionAtMs: Long = 0L
+    @Volatile
+    private var lastScreenWasSparse: Boolean = false
+    @Volatile
+    private var lastFrameFingerprint: IntArray? = null
+    @Volatile
+    private var lastVisualDiffFraction: Float = 1f
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -692,6 +704,8 @@ class BhaiAccessibilityService : AccessibilityService() {
 
         val history = mutableListOf<String>()
         val logs = mutableListOf<AutonomousLogEntry>()
+        val verifiedPathSteps = mutableListOf<AppLayoutMemoryStore.VerifiedStep>()
+        var pendingPathCandidate: AppLayoutMemoryStore.VerifiedStep? = null
         var scratchpad = ""
         var prevScreenSignature = ""
         var consecutiveStuckSteps = 0
@@ -743,6 +757,8 @@ class BhaiAccessibilityService : AccessibilityService() {
             activePlanStep = 0,
         )
         pendingSteeringNote = ""
+        lastFrameFingerprint = null
+        lastVisualDiffFraction = 1f
         floatingController?.hideGuideCallouts()
 
         val v4 = V4SettingsStore.snapshot(this)
@@ -799,8 +815,17 @@ class BhaiAccessibilityService : AccessibilityService() {
                     if (!isActive) break
 
                     val snapshots = readRichScreenSnapshot(maxNodes = 100)
-                    val screenText = formatSnapshotsForPrompt(snapshots)
                     val activePkg = _currentPackage.value.ifBlank { "unknown" }
+                    val isKnownCanvas = activePkg == "com.facebook.lite" || activePkg == "com.facebook.mlite"
+                    val labeledClickables = snapshots.count { it.isClickable && it.label.isNotBlank() }
+                    val isSparseScreen = isKnownCanvas || (labeledClickables < 6) || (snapshots.size < 10)
+                    lastScreenWasSparse = isSparseScreen
+                    val baseScreenText = formatSnapshotsForPrompt(snapshots)
+                    val screenText = if (isSparseScreen) {
+                        "(SPARSE/CUSTOM UI DETECTED on $activePkg — only $labeledClickables labeled clickable nodes. TRUST THE ATTACHED SCREENSHOT PIXELS for exact icon/button positions and use TAP_COORDS when needed!)\n$baseScreenText"
+                    } else {
+                        baseScreenText
+                    }
                     val currentSignature = "$activePkg|${snapshots.size}|${snapshots.take(18).joinToString(",") { it.label }}"
 
                     if (step > 1 && prevScreenSignature.isNotBlank() && currentSignature == prevScreenSignature) {
@@ -834,20 +859,49 @@ class BhaiAccessibilityService : AccessibilityService() {
                         },
                     )
                     floatingController?.updateOrbVisual(if (isRecovering) "SAFETY" else "RUNNING")
-                    val screenJpeg = captureScreenJpegBytes()
+                    val screenJpeg = captureScreenJpegBytes(drawGrid = true, updateDiff = true)
+                    // Promote prior action into Smart App Memory ONLY after visual confirmation that the screen changed!
+                    val prevCandidate = pendingPathCandidate
+                    if (prevCandidate != null) {
+                        val confirmed = lastVisualDiffFraction >= 0.014f ||
+                            prevCandidate.actionSummary.startsWith("OPEN_APP") ||
+                            prevCandidate.actionSummary.startsWith("TYPE_TEXT")
+                        if (confirmed) {
+                            verifiedPathSteps.add(prevCandidate)
+                        }
+                        pendingPathCandidate = null
+                    }
+                    // Pixel-diff stuck check catches missed taps even on custom canvas/Lite/WebView apps where node trees stay identical!
+                    val prevActionWasWait = history.lastOrNull()?.contains(" WAIT ") == true
+                    val visuallyStuck = step > 1 && !prevActionWasWait && lastVisualDiffFraction < 0.014f
+                    if (visuallyStuck && consecutiveStuckSteps == 0) {
+                        consecutiveStuckSteps = 1
+                        if (lastProblemDetail.isBlank()) {
+                            lastProblemDetail = "Visual pixel-diff showed screen barely changed (${(lastVisualDiffFraction * 100).toInt()}%) — previous tap likely missed."
+                        }
+                    } else if (visuallyStuck) {
+                        consecutiveStuckSteps++
+                        lastProblemDetail = "Visual pixel-diff showed screen unchanged (${(lastVisualDiffFraction * 100).toInt()}%) for $consecutiveStuckSteps steps on $activePkg."
+                    }
+                    val effectiveRecovering = isRecovering || consecutiveStuckSteps >= 2
+                    val effectiveRecoveryHint = if (effectiveRecovering) {
+                        "Stuck for $consecutiveStuckSteps consecutive steps on package '$activePkg'. Problem: $lastProblemDetail. Do NOT repeat '$lastActionKey'. Find another solution!"
+                    } else {
+                        recoveryHint
+                    }
                     if (!stealth) {
-                        val thinkSubtitle = if (isRecovering) {
+                        val thinkSubtitle = if (effectiveRecovering) {
                             lastProblemDetail.ifBlank { cleanGoal }
                         } else if (screenJpeg != null) {
-                            "Analyzing screenshot & elements…"
+                            "Analyzing grid screenshot & elements…"
                         } else {
                             "Reading live screen elements…"
                         }
                         floatingController?.showStatusPill(
-                            title = if (isRecovering) "Step $activePlanIdx/${planTitles.size} • Self-healing…"
+                            title = if (effectiveRecovering) "Step $activePlanIdx/${planTitles.size} • Self-healing…"
                             else "Step $activePlanIdx/${planTitles.size} • Thinking…",
                             subtitle = thinkSubtitle,
-                            accentHex = if (isRecovering) "#FFB443" else "#9D7BFF",
+                            accentHex = if (effectiveRecovering) "#FFB443" else "#9D7BFF",
                             showStop = true,
                             showApproval = false,
                             progressFraction = progressFor(activePlanIdx),
@@ -862,6 +916,11 @@ class BhaiAccessibilityService : AccessibilityService() {
                         pendingSteeringNote = ""
                         _autonomousState.value = _autonomousState.value.copy(steeringNote = "")
                     }
+                    val learnedHints = AppLayoutMemoryStore.buildPromptHints(
+                        context = this@BhaiAccessibilityService,
+                        activePackage = activePkg,
+                        goal = cleanGoal,
+                    )
                     val plannedNext = agent.decideNextStep(
                         goal = cleanGoal,
                         stepNumber = step,
@@ -871,12 +930,13 @@ class BhaiAccessibilityService : AccessibilityService() {
                         screenElementsText = screenText,
                         screenJpegBytes = screenJpeg,
                         scratchpad = scratchpad,
-                        recoveryHint = recoveryHint,
+                        recoveryHint = effectiveRecoveryHint,
                         missionPlan = planTitles,
                         installedApps = installedApps,
                         directAutoSend = liveV4.directAutoSend,
                         liveSteeringNote = steerToApply,
                         customInstructions = liveV4.customInstructions,
+                        learnedAppHints = learnedHints,
                     )
                     if (plannedNext.memoryNote.isNotBlank()) {
                         scratchpad = plannedNext.memoryNote
@@ -899,14 +959,14 @@ class BhaiAccessibilityService : AccessibilityService() {
                         plannedNext.action != AutonomousActionType.ASK_USER
                     ) {
                         val stuckNode = snapshots.firstOrNull { it.id == plannedNext.nodeId }
-                        val dm = resources.displayMetrics
+                        val (realW, realH) = getRealScreenSize()
                         when {
                             plannedNext.action == AutonomousActionType.CLICK_NODE && stuckNode != null -> {
                                 plannedNext.copy(
                                     action = AutonomousActionType.TAP_COORDS,
                                     statusLabel = "Trying direct tap",
-                                    xPercent = (stuckNode.bounds.exactCenterX() / dm.widthPixels.toFloat()).coerceIn(0.03f, 0.97f),
-                                    yPercent = (stuckNode.bounds.exactCenterY() / dm.heightPixels.toFloat()).coerceIn(0.03f, 0.97f),
+                                    xPercent = (stuckNode.bounds.exactCenterX() / realW.toFloat()).coerceIn(0.03f, 0.97f),
+                                    yPercent = (stuckNode.bounds.exactCenterY() / realH.toFloat()).coerceIn(0.03f, 0.97f),
                                 )
                             }
                             sameActionRepeatCount == 2 -> {
@@ -932,6 +992,11 @@ class BhaiAccessibilityService : AccessibilityService() {
                     if (next.action == AutonomousActionType.DONE) {
                         val note = next.spokenNote.ifBlank { "Task completed." }
                         val doneChecklist = buildChecklistForStep(planTitles.size, "ALL_DONE")
+                        AppLayoutMemoryStore.recordSuccessfulRun(
+                            context = this@BhaiAccessibilityService,
+                            goal = cleanGoal,
+                            verifiedSteps = verifiedPathSteps,
+                        )
                         if (!liveV4.zeroRetentionMode) {
                             MissionHistoryStore.record(
                                 context = this@BhaiAccessibilityService,
@@ -1142,6 +1207,73 @@ class BhaiAccessibilityService : AccessibilityService() {
                         )
                     }
 
+                    // Deterministic password/PIN/OTP field safety guard: always pause before typing into secret fields
+                    val targetNodeForGuard = snapshots.firstOrNull { it.id == next.nodeId }
+                    val isSecretFieldTarget = next.action == AutonomousActionType.TYPE_TEXT && (
+                        targetNodeForGuard?.isPassword == true ||
+                            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isPassword == true ||
+                            listOf("password", "pin", "otp", "passcode", "পাসওয়ার্ড", "পিন").any { kw ->
+                                targetNodeForGuard?.label?.lowercase()?.contains(kw) == true ||
+                                    next.target.lowercase().contains(kw)
+                            }
+                        )
+                    if (isSecretFieldTarget) {
+                        val q = "পাসওয়ার্ড/পিন ফিল্ড পাওয়া গেছে। নিরাপত্তার জন্য আপনি নিজে লিখে Resume চাপুন।"
+                        val pausedChecklist = buildChecklistForStep(activePlanIdx, "SAFETY")
+                        logs.add(
+                            AutonomousLogEntry(
+                                stepNumber = step,
+                                label = "Password/PIN Guard",
+                                detail = q,
+                                status = "SAFETY",
+                            ),
+                        )
+                        _autonomousState.value = _autonomousState.value.copy(
+                            awaitingApproval = true,
+                            awaitingUserInput = true,
+                            pendingActionLabel = q,
+                            statusLabel = "Paused • Password/PIN required",
+                            spokenNote = q,
+                            missionChecklist = pausedChecklist,
+                            logs = logs.toList(),
+                        )
+                        floatingController?.updateOrbVisual("SAFETY")
+                        floatingController?.showStatusPill(
+                            title = "Password / PIN Guard",
+                            subtitle = q,
+                            accentHex = "#FFB443",
+                            showStop = true,
+                            showApproval = true,
+                            approveLabel = "Resume",
+                            showSkip = false,
+                            progressFraction = progressFor(activePlanIdx),
+                            checklist = pausedChecklist,
+                        )
+                        val deferred = CompletableDeferred<OrbApprovalDecision>()
+                        pendingApprovalDeferred = deferred
+                        val decision = deferred.await()
+                        pendingApprovalDeferred = null
+                        _autonomousState.value = _autonomousState.value.copy(
+                            awaitingApproval = false,
+                            awaitingUserInput = false,
+                            pendingActionLabel = "",
+                        )
+                        if (decision == OrbApprovalDecision.STOP) {
+                            _autonomousState.value = _autonomousState.value.copy(
+                                isRunning = false,
+                                statusLabel = "Stopped by user.",
+                            )
+                            floatingController?.updateOrbVisual("IDLE")
+                            floatingController?.hideStatusPill()
+                            return@launch
+                        }
+                        history.add("Step $step: User entered password/PIN manually and tapped Resume.")
+                        consecutiveStuckSteps = 0
+                        lastProblemDetail = ""
+                        delay(450L)
+                        continue
+                    }
+
                     lastAgentActionAtMs = System.currentTimeMillis()
                     val (ok, resultMsg) = executeAutonomousAction(
                         next = next,
@@ -1150,6 +1282,27 @@ class BhaiAccessibilityService : AccessibilityService() {
                         cursorTravelMs = liveV4.cursorSpeed.travelMs,
                     )
                     lastAgentActionAtMs = System.currentTimeMillis()
+                    if (ok && next.action != AutonomousActionType.WAIT && next.action != AutonomousActionType.PRESS_BACK) {
+                        val summary = when (next.action) {
+                            AutonomousActionType.OPEN_APP -> "OPEN_APP(${next.target})"
+                            AutonomousActionType.TAP_COORDS -> "TAP(${(next.xPercent * 100).toInt()}%,${(next.yPercent * 100).toInt()}%)"
+                            AutonomousActionType.CLICK_NODE -> {
+                                val sn = snapshots.firstOrNull { it.id == next.nodeId }
+                                if (sn != null) {
+                                    val (rw, rh) = getRealScreenSize()
+                                    val px = ((sn.bounds.exactCenterX() / rw.toFloat()) * 100).toInt()
+                                    val py = ((sn.bounds.exactCenterY() / rh.toFloat()) * 100).toInt()
+                                    val tag = sn.label.ifBlank { sn.viewId }.take(18)
+                                    if (tag.isNotBlank()) "TAP \"$tag\" ($px%,$py%)" else "TAP($px%,$py%)"
+                                } else "CLICK(${next.target.take(18)})"
+                            }
+                            AutonomousActionType.TYPE_TEXT -> "TYPE(${next.target.ifBlank { "field" }.take(14)})"
+                            else -> ""
+                        }
+                        if (summary.isNotBlank()) {
+                            pendingPathCandidate = AppLayoutMemoryStore.VerifiedStep(activePkg, summary)
+                        }
+                    }
                     if (!ok) {
                         consecutiveStuckSteps++
                         lastProblemDetail = "${next.action} failed: $resultMsg"
@@ -1273,12 +1426,20 @@ class BhaiAccessibilityService : AccessibilityService() {
         return when (next.action) {
             AutonomousActionType.CLICK_NODE -> {
                 val snap = snapshots.firstOrNull { it.id == next.nodeId }
+                val activePkg = _currentPackage.value
+                val useDirectTap = lastScreenWasSparse || activePkg == "com.facebook.lite" || activePkg == "com.facebook.mlite"
                 if (snap != null) {
                     val cx = snap.bounds.exactCenterX()
                     val cy = snap.bounds.exactCenterY()
                     floatingController?.flashTargetCursor(cx, cy, stepBadge, cursorTravelMs)
                     delay(cursorDelay)
-                    val ok = clickNodeByBoundsOrLabel(snap)
+                    val ok = if (useDirectTap && !snap.isEditable) {
+                        // Sparse/custom-rendered apps (Lite, Flutter, WebView, games, new apps) respond more accurately to direct physical taps
+                        val (realW, realH) = getRealScreenSize()
+                        tapCoordinatesPercent(cx / realW.toFloat(), cy / realH.toFloat())
+                    } else {
+                        clickNodeByBoundsOrLabel(snap)
+                    }
                     ok to if (ok) "Tapped \"${snap.label.ifBlank { snap.className }}\"" else "Could not tap node #${snap.id}"
                 } else if (next.target.isNotBlank()) {
                     val ok = clickByText(next.target)
@@ -1288,9 +1449,9 @@ class BhaiAccessibilityService : AccessibilityService() {
                 }
             }
             AutonomousActionType.TAP_COORDS -> {
-                val dm = resources.displayMetrics
-                val x = next.xPercent.coerceIn(0.03f, 0.97f) * dm.widthPixels
-                val y = next.yPercent.coerceIn(0.03f, 0.97f) * dm.heightPixels
+                val (realW, realH) = getRealScreenSize()
+                val x = next.xPercent.coerceIn(0.03f, 0.97f) * realW
+                val y = next.yPercent.coerceIn(0.03f, 0.97f) * realH
                 floatingController?.flashTargetCursor(x, y, stepBadge, cursorTravelMs)
                 delay(cursorDelay)
                 val ok = tapCoordinatesPercent(next.xPercent, next.yPercent)
@@ -1298,20 +1459,20 @@ class BhaiAccessibilityService : AccessibilityService() {
             }
             AutonomousActionType.LONG_PRESS -> {
                 val snap = snapshots.firstOrNull { it.id == next.nodeId }
-                val dm = resources.displayMetrics
-                val px = snap?.bounds?.exactCenterX() ?: (next.xPercent.coerceIn(0.03f, 0.97f) * dm.widthPixels)
-                val py = snap?.bounds?.exactCenterY() ?: (next.yPercent.coerceIn(0.03f, 0.97f) * dm.heightPixels)
+                val (realW, realH) = getRealScreenSize()
+                val px = snap?.bounds?.exactCenterX() ?: (next.xPercent.coerceIn(0.03f, 0.97f) * realW)
+                val py = snap?.bounds?.exactCenterY() ?: (next.yPercent.coerceIn(0.03f, 0.97f) * realH)
                 floatingController?.flashTargetCursor(px, py, stepBadge, cursorTravelMs)
                 delay(cursorDelay)
                 val ok = longPressPx(px, py)
                 ok to if (ok) "Long-pressed target" else "Long press failed"
             }
             AutonomousActionType.DRAG_DROP -> {
-                val dm = resources.displayMetrics
-                val sx = next.xPercent.coerceIn(0.03f, 0.97f) * dm.widthPixels
-                val sy = next.yPercent.coerceIn(0.03f, 0.97f) * dm.heightPixels
-                val ex = next.endXPercent.coerceIn(0.03f, 0.97f) * dm.widthPixels
-                val ey = next.endYPercent.coerceIn(0.03f, 0.97f) * dm.heightPixels
+                val (realW, realH) = getRealScreenSize()
+                val sx = next.xPercent.coerceIn(0.03f, 0.97f) * realW
+                val sy = next.yPercent.coerceIn(0.03f, 0.97f) * realH
+                val ex = next.endXPercent.coerceIn(0.03f, 0.97f) * realW
+                val ey = next.endYPercent.coerceIn(0.03f, 0.97f) * realH
                 floatingController?.flashTargetCursor(sx, sy, stepBadge, cursorTravelMs)
                 delay(cursorDelay)
                 val ok = dragGesturePx(sx, sy, ex, ey)
@@ -1395,7 +1556,10 @@ class BhaiAccessibilityService : AccessibilityService() {
      * Captures the live screen via AccessibilityService.takeScreenshot (Android 11+) and compresses it
      * to a lightweight JPEG (~35-70KB) so Gemini Vision sees exactly what's on screen before every step.
      */
-    private suspend fun captureScreenJpegBytes(): ByteArray? {
+    private suspend fun captureScreenJpegBytes(
+        drawGrid: Boolean = true,
+        updateDiff: Boolean = false,
+    ): ByteArray? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         return try {
             floatingController?.setPillTemporarilyHidden(true)
@@ -1429,23 +1593,53 @@ class BhaiAccessibilityService : AccessibilityService() {
                 try {
                     val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, rawResult.colorSpace)
                         ?: return@withContext null
-                    val softBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                    val softBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, drawGrid)
                     hwBitmap.recycle()
                     if (softBitmap == null) return@withContext null
 
-                    val maxW = 640
+                    val activePkgNow = _currentPackage.value
+                    val needsSharpVision = lastScreenWasSparse ||
+                        activePkgNow == "com.facebook.lite" ||
+                        activePkgNow == "com.facebook.mlite"
+                    val maxW = if (needsSharpVision) 880 else 720
+                    val jpegQuality = if (needsSharpVision) 74 else 66
                     val scaled = if (softBitmap.width > maxW) {
                         val ratio = maxW.toFloat() / softBitmap.width.toFloat()
                         val targetH = (softBitmap.height * ratio).toInt().coerceAtLeast(1)
-                        Bitmap.createScaledBitmap(softBitmap, maxW, targetH, true).also {
-                            if (it !== softBitmap) softBitmap.recycle()
+                        val resized = Bitmap.createScaledBitmap(softBitmap, maxW, targetH, true)
+                        if (resized !== softBitmap) softBitmap.recycle()
+                        if (drawGrid && !resized.isMutable) {
+                            resized.copy(Bitmap.Config.ARGB_8888, true).also { resized.recycle() }
+                        } else {
+                            resized
                         }
                     } else {
-                        softBitmap
+                        if (drawGrid && !softBitmap.isMutable) {
+                            softBitmap.copy(Bitmap.Config.ARGB_8888, true).also { softBitmap.recycle() }
+                        } else {
+                            softBitmap
+                        }
+                    }
+
+                    // 1. Compute perceptual luminance fingerprint BEFORE drawing the grid overlay
+                    if (updateDiff) {
+                        val fp = computeFrameFingerprint(scaled)
+                        val prev = lastFrameFingerprint
+                        lastVisualDiffFraction = if (prev != null && prev.size == fp.size) {
+                            computeVisualDiffFraction(prev, fp)
+                        } else {
+                            1f
+                        }
+                        lastFrameFingerprint = fp
+                    }
+
+                    // 2. Draw subtle 10% cyan coordinate grid overlay for Vision AI ONLY (never shown on screen)
+                    if (drawGrid && scaled.isMutable) {
+                        drawCoordinateGrid(scaled)
                     }
 
                     val out = ByteArrayOutputStream()
-                    scaled.compress(Bitmap.CompressFormat.JPEG, 55, out)
+                    scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
                     scaled.recycle()
                     out.toByteArray()
                 } catch (e: Exception) {
@@ -1465,6 +1659,96 @@ class BhaiAccessibilityService : AccessibilityService() {
             null
         } finally {
             floatingController?.setPillTemporarilyHidden(false)
+        }
+    }
+
+    private fun computeFrameFingerprint(bitmap: Bitmap): IntArray {
+        val cols = 16
+        val rows = 28
+        val small = Bitmap.createScaledBitmap(bitmap, cols, rows, true)
+        val pixels = IntArray(cols * rows)
+        small.getPixels(pixels, 0, cols, 0, 0, cols, rows)
+        if (small !== bitmap) small.recycle()
+        return IntArray(pixels.size) { i ->
+            val p = pixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            (r * 299 + g * 587 + b * 114) / 1000
+        }
+    }
+
+    private fun computeVisualDiffFraction(prev: IntArray, curr: IntArray): Float {
+        if (prev.isEmpty() || prev.size != curr.size) return 1f
+        var changedCount = 0
+        for (i in prev.indices) {
+            if (kotlin.math.abs(prev[i] - curr[i]) >= 14) {
+                changedCount++
+            }
+        }
+        return changedCount.toFloat() / prev.size.toFloat()
+    }
+
+    private fun drawCoordinateGrid(bitmap: Bitmap) {
+        val canvas = Canvas(bitmap)
+        val w = bitmap.width.toFloat()
+        val h = bitmap.height.toFloat()
+
+        val minorLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(68, 24, 242, 178) // subtle phantom mint-cyan
+            strokeWidth = (w / 480f).coerceIn(1f, 2f)
+        }
+        val majorLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(115, 24, 242, 178)
+            strokeWidth = (w / 340f).coerceIn(1.5f, 2.8f)
+        }
+        val pillBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(150, 8, 12, 20)
+        }
+        val labelText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(235, 168, 255, 232)
+            textSize = (w * 0.024f).coerceIn(14f, 24f)
+            isFakeBoldText = true
+        }
+        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(135, 24, 242, 178)
+        }
+
+        val fm = labelText.fontMetrics
+        val textH = fm.descent - fm.ascent
+
+        for (step in 1..9) {
+            val pct = step * 10
+            val frac = pct / 100f
+            val x = w * frac
+            val y = h * frac
+            val linePaint = if (step % 2 == 0) majorLine else minorLine
+
+            canvas.drawLine(x, 0f, x, h, linePaint)
+            canvas.drawLine(0f, y, w, y, linePaint)
+
+            // Top X tick label
+            val xLabel = "$pct"
+            val xLw = labelText.measureText(xLabel)
+            val xPad = 4f
+            val topRect = RectF(x - xLw / 2f - xPad, 4f, x + xLw / 2f + xPad, textH + 8f)
+            canvas.drawRoundRect(topRect, 5f, 5f, pillBg)
+            canvas.drawText(xLabel, x - xLw / 2f, 6f - fm.ascent, labelText)
+
+            // Left Y tick label
+            val yLabel = "$pct"
+            val yLw = labelText.measureText(yLabel)
+            val leftRect = RectF(4f, y - textH / 2f - 2f, yLw + 12f, y + textH / 2f + 2f)
+            canvas.drawRoundRect(leftRect, 5f, 5f, pillBg)
+            canvas.drawText(yLabel, 8f, y - textH / 2f - fm.ascent, labelText)
+        }
+
+        // Subtle intersection dots every 20%
+        val dotR = (w / 240f).coerceIn(2f, 3.8f)
+        for (xi in 2..8 step 2) {
+            for (yi in 2..8 step 2) {
+                canvas.drawCircle(w * (xi / 10f), h * (yi / 10f), dotR, dotPaint)
+            }
         }
     }
 
@@ -1496,21 +1780,87 @@ class BhaiAccessibilityService : AccessibilityService() {
 
     // --- Live Node Tree Snapshotting ---
 
-    fun readRichScreenSnapshot(maxNodes: Int = 85): List<ScreenNodeSnapshot> {
+    /**
+     * Returns true physical display dimensions matching getBoundsInScreen(),
+     * takeScreenshot(), and dispatchGesture() — avoiding status/nav bar Y-offset drift.
+     */
+    private fun getRealScreenSize(): Pair<Int, Int> {
+        return try {
+            val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+                val b = wm.maximumWindowMetrics.bounds
+                if (b.width() > 0 && b.height() > 0) {
+                    return b.width() to b.height()
+                }
+            }
+            @Suppress("DEPRECATION")
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm?.defaultDisplay?.getRealMetrics(dm)
+            if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                dm.widthPixels to dm.heightPixels
+            } else {
+                val fallback = resources.displayMetrics
+                fallback.widthPixels.coerceAtLeast(1) to fallback.heightPixels.coerceAtLeast(1)
+            }
+        } catch (_: Exception) {
+            val fallback = resources.displayMetrics
+            fallback.widthPixels.coerceAtLeast(1) to fallback.heightPixels.coerceAtLeast(1)
+        }
+    }
+
+    fun readRichScreenSnapshot(maxNodes: Int = 100): List<ScreenNodeSnapshot> {
         val root = rootInActiveWindow ?: return emptyList()
-        val out = mutableListOf<ScreenNodeSnapshot>()
+        val (screenW, screenH) = getRealScreenSize()
+        val rawCandidates = mutableListOf<ScreenNodeSnapshot>()
         val seenKeys = mutableSetOf<String>()
         val counter = intArrayOf(1)
-        val dm = resources.displayMetrics
-        collectSnapshots(root, out, seenKeys, counter, maxNodes, dm.widthPixels, dm.heightPixels)
-        return out
+        // Collect generously first so top/bottom nav bars and clickable controls
+        // are NEVER crowded out by Facebook/Instagram feed text nodes.
+        collectSnapshots(root, rawCandidates, seenKeys, counter, maxCandidates = 260, screenW = screenW, screenH = screenH)
+        if (rawCandidates.isEmpty()) return emptyList()
+
+        val ranked = rawCandidates.sortedWith(
+            compareBy<ScreenNodeSnapshot> { s ->
+                val cyFrac = s.bounds.exactCenterY() / screenH.toFloat()
+                val inChromeBar = cyFrac < 0.16f || cyFrac > 0.85f
+                when {
+                    s.isEditable -> 0 // Search bars & message composers ALWAYS first
+                    inChromeBar && s.isClickable -> 1 // Top/bottom nav icons (Messenger, Search, Back, Tabs)
+                    s.isClickable && s.label.isNotBlank() -> 2 // Labeled buttons & chat rows
+                    s.isClickable -> 3 // Icon-only clickable controls
+                    s.isScrollable -> 4
+                    inChromeBar && s.label.isNotBlank() -> 5 // Header titles (active chat name!)
+                    else -> 6 // Passive mid-screen feed post text last
+                }
+            }.thenBy { it.bounds.top }.thenBy { it.bounds.left },
+        )
+
+        val passiveLimit = (maxNodes * 0.25f).toInt().coerceAtLeast(12)
+        var passiveCount = 0
+        val selected = mutableListOf<ScreenNodeSnapshot>()
+        for (item in ranked) {
+            if (selected.size >= maxNodes) break
+            val isPassiveMid = !item.isClickable && !item.isEditable && !item.isScrollable &&
+                (item.bounds.exactCenterY() / screenH.toFloat()) in 0.16f..0.85f
+            if (isPassiveMid) {
+                if (passiveCount >= passiveLimit) continue
+                passiveCount++
+            }
+            selected.add(item)
+        }
+
+        // Re-order visually top-to-bottom and assign clean sequential IDs 1..N
+        return selected
+            .sortedWith(compareBy<ScreenNodeSnapshot> { it.bounds.top / 48 }.thenBy { it.bounds.left })
+            .mapIndexed { idx, snap -> snap.copy(id = idx + 1) }
     }
 
     private fun formatSnapshotsForPrompt(snapshots: List<ScreenNodeSnapshot>): String {
         if (snapshots.isEmpty()) return "(No readable interactive elements on screen.)"
-        val dm = resources.displayMetrics
-        val w = dm.widthPixels.coerceAtLeast(1).toFloat()
-        val h = dm.heightPixels.coerceAtLeast(1).toFloat()
+        val (realW, realH) = getRealScreenSize()
+        val w = realW.coerceAtLeast(1).toFloat()
+        val h = realH.coerceAtLeast(1).toFloat()
         return snapshots.joinToString("\n") { s ->
             val flags = buildList {
                 if (s.isClickable) add("click")
@@ -1522,9 +1872,14 @@ class BhaiAccessibilityService : AccessibilityService() {
                 if (s.isPassword) add("PWD")
             }.joinToString(",").ifEmpty { "info" }
             val idTag = if (s.viewId.isNotBlank()) " #${s.viewId}" else ""
-            val cx = ((s.bounds.exactCenterX() / w) * 100).toInt()
-            val cy = ((s.bounds.exactCenterY() / h) * 100).toInt()
-            "${s.id} | ${s.className}$idTag | $flags | \"${s.label}\" | (${cx}%,${cy}%)"
+            val cxPct = ((s.bounds.exactCenterX() / w) * 100).toInt().coerceIn(0, 100)
+            val cyPct = ((s.bounds.exactCenterY() / h) * 100).toInt().coerceIn(0, 100)
+            val zone = when {
+                cyPct < 16 -> "TOP"
+                cyPct > 85 -> "BOT"
+                else -> "MID"
+            }
+            "${s.id} [$zone] | ${s.className}$idTag | $flags | \"${s.label}\" | (${cxPct}%,${cyPct}%)"
         }
     }
 
@@ -1533,21 +1888,26 @@ class BhaiAccessibilityService : AccessibilityService() {
         out: MutableList<ScreenNodeSnapshot>,
         seenKeys: MutableSet<String>,
         counter: IntArray,
-        maxNodes: Int,
+        maxCandidates: Int,
         screenW: Int,
         screenH: Int,
     ) {
-        if (out.size >= maxNodes) return
+        if (out.size >= maxCandidates) return
+        // Skip hidden / off-screen / behind-tab ViewPager nodes (huge fix for Facebook!)
+        if (!node.isVisibleToUser) return
+
         val rect = Rect()
         node.getBoundsInScreen(rect)
 
         val visibleOnScreen = !rect.isEmpty &&
-            rect.width() > 6 &&
-            rect.height() > 6 &&
+            rect.width() > 8 &&
+            rect.height() > 8 &&
             rect.bottom > 0 &&
             rect.top < screenH &&
             rect.right > 0 &&
-            rect.left < screenW
+            rect.left < screenW &&
+            // Skip gigantic full-screen root wrappers that add zero targeting value
+            !(rect.width() >= screenW * 0.96f && rect.height() >= screenH * 0.88f && !node.isScrollable && !node.isEditable)
 
         if (visibleOnScreen) {
             val text = node.text?.toString()?.trim().orEmpty()
@@ -1563,15 +1923,18 @@ class BhaiAccessibilityService : AccessibilityService() {
             val viewIdHint = if (node.isClickable || node.isEditable) rawViewId else ""
             val label = text.ifEmpty { desc.ifEmpty { hint.ifEmpty { viewIdHint } } }.take(72)
 
-            // Skip empty structural containers so Facebook/Messenger/WhatsApp chat items fit inside maxNodes
+            val cyFrac = rect.exactCenterY() / screenH.toFloat()
+            val isTopBottomIcon = (cyFrac < 0.16f || cyFrac > 0.85f) && node.isClickable && rect.width() < screenW * 0.4f
+            // Keep labeled elements, editable inputs, scrollable views, leaf clickables, AND top/bottom nav icon wrappers
             val isWorthKeeping = label.isNotEmpty() ||
                 node.isEditable ||
                 node.isScrollable ||
+                isTopBottomIcon ||
                 (node.isClickable && node.childCount == 0)
 
             if (isWorthKeeping) {
                 val shortClass = node.className?.toString()?.substringAfterLast('.') ?: "View"
-                val dedupKey = "$label|$shortClass|${rect.centerX() / 24}|${rect.centerY() / 24}"
+                val dedupKey = "$label|$shortClass|${rect.centerX() / 20}|${rect.centerY() / 20}"
                 if (seenKeys.add(dedupKey)) {
                     out.add(
                         ScreenNodeSnapshot(
@@ -1595,8 +1958,8 @@ class BhaiAccessibilityService : AccessibilityService() {
 
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            collectSnapshots(child, out, seenKeys, counter, maxNodes, screenW, screenH)
-            if (out.size >= maxNodes) break
+            collectSnapshots(child, out, seenKeys, counter, maxCandidates, screenW, screenH)
+            if (out.size >= maxCandidates) break
         }
     }
 
@@ -1614,19 +1977,17 @@ class BhaiAccessibilityService : AccessibilityService() {
     private fun clickNodeByBoundsOrLabel(snapshot: ScreenNodeSnapshot): Boolean {
         val root = rootInActiveWindow
         if (root != null) {
-            val matched = findNodeByBounds(root, snapshot.bounds)
+            val matched = findNodeBySnapshot(root, snapshot)
             if (matched != null && clickNodeOrParent(matched)) {
                 return true
             }
         }
-        if (snapshot.label.isNotBlank() && clickByText(snapshot.label)) {
-            return true
-        }
-        // Gesture tap directly at node center as guaranteed fallback
-        val dm = resources.displayMetrics
+        // Directly tap the exact physical center of the chosen element.
+        // Avoid blind clickByText(label) here so we NEVER accidentally click a random post with the same word!
+        val (realW, realH) = getRealScreenSize()
         return tapCoordinatesPercent(
-            snapshot.bounds.exactCenterX() / dm.widthPixels.toFloat(),
-            snapshot.bounds.exactCenterY() / dm.heightPixels.toFloat(),
+            snapshot.bounds.exactCenterX() / realW.toFloat(),
+            snapshot.bounds.exactCenterY() / realH.toFloat(),
         )
     }
 
@@ -1635,9 +1996,9 @@ class BhaiAccessibilityService : AccessibilityService() {
         textToType: String,
         pressEnter: Boolean,
     ): Boolean {
-        val dm = resources.displayMetrics
+        val (realW, realH) = getRealScreenSize()
         val root = rootInActiveWindow ?: return false
-        var target = findNodeByBounds(root, snapshot.bounds)
+        var target = findNodeBySnapshot(root, snapshot)
         if (target == null || !target.isEditable) {
             target = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 ?: findFirstEditable(root)
@@ -1648,8 +2009,8 @@ class BhaiAccessibilityService : AccessibilityService() {
         } else {
             // Tap the box coordinates directly so Messenger/WhatsApp/Facebook spawns the input focus
             tapCoordinatesPercent(
-                snapshot.bounds.exactCenterX() / dm.widthPixels.toFloat(),
-                snapshot.bounds.exactCenterY() / dm.heightPixels.toFloat(),
+                snapshot.bounds.exactCenterX() / realW.toFloat(),
+                snapshot.bounds.exactCenterY() / realH.toFloat(),
             )
         }
         delay(220L)
@@ -1657,7 +2018,7 @@ class BhaiAccessibilityService : AccessibilityService() {
         // Refresh window after focus so ACTION_SET_TEXT targets the active edit buffer
         val refreshedRoot = rootInActiveWindow ?: return false
         val focused = refreshedRoot.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: findNodeByBounds(refreshedRoot, snapshot.bounds)?.takeIf { it.isEditable }
+            ?: findNodeBySnapshot(refreshedRoot, snapshot)?.takeIf { it.isEditable }
             ?: findFirstEditable(refreshedRoot)
             ?: return false
 
@@ -1756,9 +2117,9 @@ class BhaiAccessibilityService : AccessibilityService() {
     }
 
     fun tapCoordinatesPercent(xPercent: Float, yPercent: Float): Boolean {
-        val metrics = resources.displayMetrics
-        val x = xPercent.coerceIn(0.02f, 0.98f) * metrics.widthPixels
-        val y = yPercent.coerceIn(0.02f, 0.98f) * metrics.heightPixels
+        val (realW, realH) = getRealScreenSize()
+        val x = xPercent.coerceIn(0.02f, 0.98f) * realW
+        val y = yPercent.coerceIn(0.02f, 0.98f) * realH
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 80))
@@ -1790,10 +2151,10 @@ class BhaiAccessibilityService : AccessibilityService() {
     }
 
     private fun performHorizontalSwipe(left: Boolean): Boolean {
-        val dm = resources.displayMetrics
-        val midY = dm.heightPixels * 0.5f
-        val startX = dm.widthPixels * if (left) 0.82f else 0.18f
-        val endX = dm.widthPixels * if (left) 0.18f else 0.82f
+        val (realW, realH) = getRealScreenSize()
+        val midY = realH * 0.5f
+        val startX = realW * if (left) 0.82f else 0.18f
+        val endX = realW * if (left) 0.18f else 0.82f
         return dragGesturePx(startX, midY, endX, midY)
     }
 
@@ -1813,10 +2174,10 @@ class BhaiAccessibilityService : AccessibilityService() {
     }
 
     private fun performFallbackSwipe(forward: Boolean): Boolean {
-        val metrics = resources.displayMetrics
-        val midX = metrics.widthPixels * 0.5f
-        val startY = metrics.heightPixels * if (forward) 0.72f else 0.30f
-        val endY = metrics.heightPixels * if (forward) 0.28f else 0.72f
+        val (realW, realH) = getRealScreenSize()
+        val midX = realW * 0.5f
+        val startY = realH * if (forward) 0.72f else 0.30f
+        val endY = realH * if (forward) 0.28f else 0.72f
         val path = Path().apply {
             moveTo(midX, startY)
             lineTo(midX, endY)
@@ -1840,25 +2201,59 @@ class BhaiAccessibilityService : AccessibilityService() {
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
         if (!bounds.isEmpty) {
-            val metrics = resources.displayMetrics
+            val (realW, realH) = getRealScreenSize()
             return tapCoordinatesPercent(
-                bounds.exactCenterX() / metrics.widthPixels.toFloat(),
-                bounds.exactCenterY() / metrics.heightPixels.toFloat(),
+                bounds.exactCenterX() / realW.toFloat(),
+                bounds.exactCenterY() / realH.toFloat(),
             )
         }
         return false
     }
 
-    private fun findNodeByBounds(node: AccessibilityNodeInfo, target: Rect): AccessibilityNodeInfo? {
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (rect == target) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val found = findNodeByBounds(child, target)
-            if (found != null) return found
+    /**
+     * Scores candidate nodes by bounds match, className, label, and interactivity
+     * so we click the exact intended button instead of a passive sibling wrapper.
+     */
+    private fun findNodeBySnapshot(root: AccessibilityNodeInfo, snapshot: ScreenNodeSnapshot): AccessibilityNodeInfo? {
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = 0
+        val targetRect = snapshot.bounds
+        val tol = 8
+
+        fun visit(node: AccessibilityNodeInfo) {
+            if (!node.isVisibleToUser) return
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            val boundsExact = rect == targetRect
+            val boundsClose = !rect.isEmpty &&
+                kotlin.math.abs(rect.left - targetRect.left) <= tol &&
+                kotlin.math.abs(rect.top - targetRect.top) <= tol &&
+                kotlin.math.abs(rect.right - targetRect.right) <= tol &&
+                kotlin.math.abs(rect.bottom - targetRect.bottom) <= tol
+
+            if (boundsExact || boundsClose) {
+                var score = if (boundsExact) 10 else 6
+                val shortClass = node.className?.toString()?.substringAfterLast('.') ?: ""
+                if (shortClass == snapshot.className) score += 4
+                if (node.isClickable == snapshot.isClickable) score += 3
+                if (node.isEditable && snapshot.isEditable) score += 5
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                if (snapshot.label.isNotBlank() && (text.startsWith(snapshot.label) || desc.startsWith(snapshot.label))) {
+                    score += 6
+                }
+                if (score > bestScore) {
+                    bestScore = score
+                    bestNode = node
+                }
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                visit(child)
+            }
         }
-        return null
+        visit(root)
+        return bestNode
     }
 
     private fun findNodeByContentDescription(node: AccessibilityNodeInfo, query: String): AccessibilityNodeInfo? {

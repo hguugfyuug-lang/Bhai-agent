@@ -382,6 +382,7 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
         directAutoSend: Boolean = true,
         liveSteeringNote: String = "",
         customInstructions: String = "",
+        learnedAppHints: String = "",
     ): NextAutonomousAction {
         val historyBlock = if (history.isEmpty()) "None yet."
         else history.takeLast(12).joinToString("\n") { "- $it" }
@@ -410,7 +411,7 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
         }
 
         val visionHint = if (screenJpegBytes != null && screenJpegBytes.isNotEmpty()) {
-            "A LIVE SCREENSHOT IMAGE of the user's current Android screen is attached above. Look carefully at the ACTUAL image first — check icons, buttons, progress bars, popups, text fields, and whether your previous step succeeded — then cross-reference with the numbered element list below!"
+            "A LIVE SCREENSHOT IMAGE of the user's current Android screen is attached above WITH A SUBTLE 10% COORDINATE GRID (10..90 tick marks along top=X% and left=Y%). Look carefully at the ACTUAL image first — check icons, buttons, progress bars, popups, text fields, and read exact (xPercent, yPercent) straight off the grid lines (e.g., line 40 = 0.40, halfway between 80 and 90 = 0.85) — then cross-reference with the numbered element list below!"
         } else {
             "No screenshot image is available for this screen (e.g., protected/secure screen or older Android). Rely carefully on the live element list below."
         }
@@ -428,10 +429,13 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
         val customRulesBlock = if (customInstructions.isBlank()) "" else {
             "\nUSER CUSTOM AGENT RULES:\n$customInstructions\n"
         }
+        val learnedMemoryBlock = if (learnedAppHints.isBlank()) "" else {
+            "\n🧠 SMART APP MEMORY (VERIFIED FROM PAST SUCCESSFUL RUNS — FOLLOW WHEN SCREEN MATCHES):\n$learnedAppHints\n"
+        }
 
         val prompt = """
             You are BHAI AGENT v4.0 Phantom — an ultra-fast, Skydive-class autonomous Android phone-use agent built by Developer Saidul.
-            Operate in a tight OBSERVE -> THINK -> ACT -> RE-OBSERVE loop: carefully identify EVERY visible app element, button, icon, text field, and coordinate FIRST so you make ZERO wrong taps, then execute ONE crisp step.$recoveryBlock$steeringBlock$customRulesBlock
+            Operate in a tight OBSERVE -> THINK -> ACT -> RE-OBSERVE loop: carefully identify EVERY visible app element, button, icon, text field, and coordinate FIRST so you make ZERO wrong taps, then execute ONE crisp step.$recoveryBlock$steeringBlock$customRulesBlock$learnedMemoryBlock
 
             $visionHint
 
@@ -447,21 +451,35 @@ class SkydiveAutonomousAgent(private val context: Context? = null) {
             PREVIOUS ACTIONS TAKEN:
             $historyBlock
 
-            LIVE VISIBLE SCREEN MAP (id | type #viewId | flags | label | (x%,y%)):
+            LIVE VISIBLE SCREEN MAP (id [ZONE] | type #viewId | flags | label | (x%,y%)):
+            Zones: [TOP] = top bar/header/search/chat icon, [MID] = main content/list/feed, [BOT] = bottom tabs/composer/send.
             $screenElementsText
 
             v4.0 EXECUTION RULES:
-            1. Fill "thought" with 1 ultra-short sentence noting what is actually on screen and why this action is accurate.
+            1. Fill "thought" with 1 ultra-short sentence noting what is actually on screen (and whether it matches the goal) and why this action is accurate.
             2. Choose EXACTLY ONE next action that directly advances the goal.
-            3. Prefer CLICK_NODE or TYPE_TEXT using exact numeric nodeId from the screen map. Match #viewId (e.g., #send_button, #composer, #search_bar), className, and flags (focused, selected, checked, PWD) together with the attached screenshot so you NEVER tap the wrong button. Use TAP_COORDS (0.0..1.0) only if no matching nodeId exists or a prior CLICK_NODE failed.
+            3. Prefer CLICK_NODE or TYPE_TEXT using exact numeric nodeId from the screen map. Match [TOP]/[MID]/[BOT] zone, #viewId (e.g., #send_button, #composer, #search_bar), className, and flags (focused, selected, checked, PWD) together with the attached screenshot so you NEVER tap the wrong button. Use TAP_COORDS (0.0..1.0) only if no matching nodeId exists or a prior CLICK_NODE failed.
             4. Never type passwords or OTPs when a field has flag PWD — use ASK_USER immediately so the user enters it safely.
-            5. APP DISCOVERY & LAUNCHING: You are connected to all apps in CONNECTED PHONE APPS. Use OPEN_APP with the exact app label (or PLAY_STORE_SEARCH to install missing apps). Wait while Play Store downloads/installs.
-            6. SCREEN READING & WRITING: Read visible chats/forms carefully into memoryNote before typing. For TYPE_TEXT, pass the exact text to write and pressEnter=true if it is a search box or chat send-on-enter field.
-            7. ACCOUNT SETUP / MULTI-SCREEN FORMS: Fill ONLY details given by the user. Never invent passwords, OTPs, emails, or phone numbers — return ASK_USER so the user can enter secrets and tap Resume.
-            8. MESSAGING & AUTO-SEND: $sendApprovalRule
-            9. If no reply text was specified, write a short natural message matching the incoming language (Bangla/Banglish/English).
-            10. If stuck or previous tap didn't change the screen, recover immediately (dismiss popup, TAP_COORDS, SCROLL_DOWN/UP, PRESS_BACK, or alternate app/URL).
-            11. Return action=DONE as soon as the goal is visibly complete. Keep spokenNote very short and natural in the user's language.
+            5. FACEBOOK & FACEBOOK LITE ANTI-DRIFT:
+               - If the goal mentions "Facebook Lite" / "FB Lite" OR com.facebook.lite is already open (or Messenger is NOT installed), STAY inside Facebook Lite (com.facebook.lite)! Do NOT switch away to another app.
+               - Facebook Lite renders tiny icons on a custom canvas where text labels are often missing or wrong — look FIRST at the attached sharp SCREENSHOT pixels and use TAP_COORDS at the exact visual icon center!
+               - Inside Facebook Lite Home feed: IGNORE everything in [MID] (posts, photos, videos, stories, Like/Comment/Share buttons). Look ONLY at the [TOP] bar: tap the **Messages / Chat Bubble icon** (usually in the top tab row around y=10%-15%, 3rd tab from left OR top-right speech-bubble icon — verify visually in the screenshot!).
+               - Once in the Facebook Lite Messages list: tap the **Search box / Magnifying glass** near the top (NOT the main Home feed search unless opening the person's profile and tapping "Message"). Type the exact contact name, tap the matching person's row, VERIFY the [TOP] header shows their exact name, then tap the [BOT] "Write a message" box, type the message/poem, and tap the [BOT] Send arrow!
+               - If using full Facebook (not Lite) and Messenger IS in CONNECTED PHONE APPS, prefer OPEN_APP("Messenger") directly to skip the news feed.
+            6. UNIVERSAL NEW / UNKNOWN APPS: If the current app is unfamiliar, custom-rendered (Flutter, React Native, WebView, game), or shows a sparse screen map:
+               - First orient visually from the SCREENSHOT: locate [TOP] navigation icons (back, search, inbox, menu), [BOT] tabs/composers/send buttons, and ignore ads/banners/feed noise in [MID].
+               - Dismiss onboarding popups, cookie banners, update prompts, or "Skip/Not now" dialogs before continuing.
+               - If node labels are missing or vague, trust the screenshot pixels and use TAP_COORDS at the exact icon center.
+               - After every tap, verify the new screen actually matches your intent; if it opened the wrong place, PRESS_BACK immediately and try the next clearest control or Search.
+            7. WRONG-SCREEN SELF-CORRECTION: If you accidentally opened someone's post, comment sheet, Reel, Story, photo viewer, ad, or the wrong person's profile/chat, IMMEDIATELY return PRESS_BACK — NEVER tap deeper or type into a comment box!
+            8. EXACT CONTACT VERIFICATION: Before typing a message or poem in Messenger/WhatsApp/Instagram/SMS/any chat app, use the Search bar to find the exact person name from the goal, tap the matching contact row, and VERIFY the [TOP] chat header shows that person's name BEFORE typing/sending.
+            9. APP DISCOVERY & LAUNCHING: You are connected to all apps in CONNECTED PHONE APPS. Use OPEN_APP with the exact app label (or PLAY_STORE_SEARCH to install missing apps). Wait while Play Store downloads/installs.
+            10. SCREEN READING & WRITING: Read visible chats/forms carefully into memoryNote before typing. For TYPE_TEXT, pass the exact text to write and pressEnter=true if it is a search box or chat send-on-enter field.
+            11. ACCOUNT SETUP / MULTI-SCREEN FORMS: Fill ONLY details given by the user. Never invent passwords, OTPs, emails, or phone numbers — return ASK_USER so the user can enter secrets and tap Resume.
+            12. MESSAGING & AUTO-SEND: $sendApprovalRule
+            13. If no reply text was specified, write a short natural message matching the incoming language (Bangla/Banglish/English).
+            14. If stuck or previous tap didn't change the screen, recover immediately (dismiss popup, TAP_COORDS, SCROLL_DOWN/UP, PRESS_BACK, or alternate app/URL).
+            15. Return action=DONE as soon as the goal is visibly complete. Keep spokenNote very short and natural in the user's language.
         """.trimIndent()
 
         val ctx = context

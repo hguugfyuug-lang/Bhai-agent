@@ -49,10 +49,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.material.icons.outlined.Route
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.ai.ExtractedMemoryDraft
+import com.example.data.local.AppLayoutMemoryStore
+import com.example.data.local.ContactToneMemoryStore
 import com.example.data.local.MemoryEntity
 import com.example.ui.components.StatusPillBadge
 
@@ -244,6 +249,78 @@ fun MemoryScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Compact Smart App Memory & Learned Shortcuts Card
+        val context = LocalContext.current
+        var refreshToken by remember { mutableStateOf(0) }
+        val learnedShortcuts = remember(refreshToken) { AppLayoutMemoryStore.getAllShortcuts(context) }
+        val learnedAppsCount = remember(refreshToken) { AppLayoutMemoryStore.getLearnedAppCount(context) }
+        val friendToneCount = remember(refreshToken) { ContactToneMemoryStore.countProfiles(context) }
+
+        if (learnedShortcuts.isNotEmpty() || learnedAppsCount > 0 || friendToneCount > 0) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 820.dp)
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Route,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Smart App Memory",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                AppLayoutMemoryStore.clearAll(context)
+                                ContactToneMemoryStore.clearAll(context)
+                                refreshToken++
+                            },
+                            modifier = Modifier.testTag("clear_smart_app_memory_button"),
+                        ) {
+                            Text("Clear", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    Text(
+                        text = "$learnedAppsCount apps mapped • ${learnedShortcuts.size} shortcuts • $friendToneCount friend tones",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    learnedShortcuts.take(3).forEach { sc ->
+                        Text(
+                            text = "⚡ ${sc.goalLabel} (${sc.hitCount}x)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }

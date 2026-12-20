@@ -18,6 +18,7 @@ import com.example.data.ai.UniversalAiClient
 import com.example.data.ai.UniversalAiNormalizer
 import com.example.data.ai.configureAppCheck
 import com.example.data.local.AppDatabase
+import com.example.data.local.ContactToneMemoryStore
 import com.example.data.local.V4Settings
 import com.example.data.local.V4SettingsStore
 import com.google.firebase.Firebase
@@ -128,6 +129,13 @@ class BhaiNotificationListenerService : NotificationListenerService() {
                 val sent = sendDirectRemoteReply(replyAction, replyText)
                 if (sent) {
                     recentSelfTexts[replyText.lowercase()] = System.currentTimeMillis()
+                    ContactToneMemoryStore.recordExchange(
+                        context = applicationContext,
+                        appLabel = appLabel,
+                        sender = sender,
+                        incoming = cleanText,
+                        replySent = replyText,
+                    )
                     V4SettingsStore.recordAutoReply(
                         context = applicationContext,
                         appLabel = appLabel,
@@ -226,14 +234,23 @@ class BhaiNotificationListenerService : NotificationListenerService() {
                 .joinToString("; ") { "${it.title}: ${it.content}" }
         }.getOrDefault("")
 
+        val friendToneContext = ContactToneMemoryStore.buildPromptContext(
+            context = applicationContext,
+            appLabel = appLabel,
+            sender = sender,
+        )
+
         val systemPrompt = buildString {
             appendLine("You are replying to a private $appLabel inbox message AS THE USER THEMSELVES.")
             appendLine("Persona / speaking style: $persona")
+            if (friendToneContext.isNotBlank()) {
+                appendLine(friendToneContext)
+            }
             if (memoryHints.isNotBlank()) {
                 appendLine("Personal facts/context: $memoryHints")
             }
             appendLine("Rules:")
-            appendLine("- Match the sender's language naturally (Bangla, Banglish, or English).")
+            appendLine("- Match the sender's language and personal vibe naturally (Bangla, Banglish, or English).")
             appendLine("- Keep it very short (1 sentence, natural human chat reply, no quotes, no prefixes, no signatures).")
             appendLine("- Never reveal you are an AI or bot. Never share passwords, OTPs, bank info, or private addresses.")
             appendLine("- If the sender asks for something urgent/money/OTP, politely say you're a bit busy right now and will call/check shortly.")

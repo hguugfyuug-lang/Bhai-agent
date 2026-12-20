@@ -106,8 +106,12 @@ class AgentActionExecutor(private val context: Context) {
 
         val knownPackageCandidates: List<Pair<List<String>, List<String>>> = listOf(
             listOf("messenger lite") to listOf("com.facebook.mlite", "com.facebook.orca"),
-            listOf("messenger", "fb message", "facebook message") to listOf("com.facebook.orca", "com.facebook.mlite", "com.facebook.katana"),
-            listOf("facebook lite", "fb lite") to listOf("com.facebook.lite", "com.facebook.katana"),
+            listOf("facebook lite", "fb lite", "fb lite e", "facebook lite e", "ফেসবুক লাইট") to listOf("com.facebook.lite", "com.facebook.katana"),
+            listOf(
+                "messenger", "fb message", "facebook message", "fb inbox", "facebook inbox",
+                "fb msg", "facebook msg", "facebook e message", "facebook chat", "fb chat",
+                "ম্যাসেঞ্জার", "মেসেঞ্জার", "ফেসবুক মেসেজ", "ফেসবুক ইনবক্স",
+            ) to listOf("com.facebook.orca", "com.facebook.mlite", "com.facebook.lite", "com.facebook.katana"),
             listOf("facebook", "fb") to listOf("com.facebook.katana", "com.facebook.lite"),
             listOf("whatsapp business") to listOf("com.whatsapp.w4b", "com.whatsapp"),
             listOf("whatsapp", "wa") to listOf("com.whatsapp", "com.whatsapp.w4b"),
